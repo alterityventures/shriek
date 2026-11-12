@@ -441,6 +441,29 @@ def purge_hermes_and_reset_pf(
     }
 
 
+RAPPORT_SILENCE_DICT = (
+    "{ ipEnabled = 0; clServerEnabled = 0; clClientEnabled = 0; clBLEClient = 0; "
+    "btPipeEnabled = 0; clHomeKit = 0; clMaxConnectionCount = 0; idsEnabled = 0; "
+    "siriEnabled = 0; mcEnabled = 0; hidEnabled = 0; touchEnabled = 0; "
+    "rdServerEnabled = 0; rdClientEnabled = 0; rdPairingServer = 0; rdBLEServer = 0; "
+    "rdBLEClient = 0; rdNearbyActionV2 = 0; rdNoInfra = 1; rdNoUSB = 1; }"
+)
+
+
+def silence_rapportd_listeners(target_uid: int) -> None:
+    """Disable rapportd wildcard TCP/BLE servers via CFPreferences (persists with SIP enabled)."""
+    try:
+        uname = pwd.getpwuid(target_uid).pw_name
+    except KeyError:
+        return
+    prefix = ["/usr/bin/sudo", "-u", uname]
+    _run(prefix + ["/usr/bin/defaults", "write", "com.apple.rapport", RAPPORT_SILENCE_DICT])
+    _run(prefix + ["/usr/bin/defaults", "-currentHost", "write", "com.apple.controlcenter", "AirplayRecieverEnabled", "-bool", "false"])
+    _run(prefix + ["/usr/bin/defaults", "write", "com.apple.coreservices.useractivityd", "ActivityAdvertisingAllowed", "-bool", "false"])
+    _run(prefix + ["/usr/bin/defaults", "write", "com.apple.coreservices.useractivityd", "ActivityReceivingAllowed", "-bool", "false"])
+    _run(["/usr/bin/notifyutil", "-p", "com.apple.rapport.prefsChanged"])
+
+
 def apply_live_pass(
     backup_dir: Path,
     uid: int | None = None,
@@ -502,7 +525,7 @@ def apply_live_pass(
             elif "150" in reason or "System Integrity Protection" in reason or "not permitted" in reason.lower():
                 apple_sip_blocked += 1
 
-    # 5. Power, sleep-wake, Bonjour multicast, AWDL, and ALF stealth hardening
+    # 5. Power, sleep-wake, Bonjour multicast, AWDL, ALF stealth, and SIP-safe rapportd listener shutdown
     _run(["/usr/bin/pmset", "-a", "powernap", "0", "tcpkeepalive", "0", "womp", "0", "proximitywake", "0", "ttyskeepawake", "0"])
     _run(["/usr/bin/defaults", "write", "/Library/Preferences/com.apple.mDNSResponder.plist", "NoMulticastAdvertisements", "-bool", "YES"])
     _run(["/usr/libexec/ApplicationFirewall/socketfilterfw", "--setglobalstate", "on"])
@@ -511,6 +534,7 @@ def apply_live_pass(
     _run(["/usr/libexec/ApplicationFirewall/socketfilterfw", "--setallowsignedapp", "off"])
     _run(["/sbin/ifconfig", "awdl0", "down"])
     _run(["/sbin/ifconfig", "llw0", "down"])
+    silence_rapportd_listeners(target_uid)
 
     wifi_powered_off = False
     if radios_off:
