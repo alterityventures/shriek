@@ -805,13 +805,21 @@ def quarantine_proton_library(
             _disable_label(f"user/{target_uid}", lbl, protected)
 
     moved_paths: list[str] = []
+    skipped_cloudstorage_paths: list[str] = []
     for app_key in selected:
         spec = proton_map[app_key]
         app_dest = dest_root / app_key
         for display_rel, full_path in _resolve_proton_paths(home, spec):
             if not full_path.exists() and not full_path.is_symlink():
                 continue
-            safe_leaf = display_rel.lstrip("~/").replace("/", "__")
+            # Hard safety invariant: NEVER copy, move, or delete FileProvider
+            # CloudStorage mounts (user cloud files; deleting locally can sync
+            # deletions upstream or touch multi-hundred-GB trees).
+            rel_norm = display_rel.lstrip("~/")
+            if rel_norm.startswith("Library/CloudStorage/") or "/CloudStorage/" in str(full_path):
+                skipped_cloudstorage_paths.append(display_rel)
+                continue
+            safe_leaf = rel_norm.replace("/", "__")
             target_copy = app_dest / safe_leaf
             app_dest.mkdir(parents=True, exist_ok=True)
             if full_path.is_symlink() or full_path.is_file():
@@ -829,6 +837,7 @@ def quarantine_proton_library(
         "apps": selected,
         "quarantine_dir": str(dest_root),
         "quarantined_paths": moved_paths,
+        "skipped_cloudstorage_paths": skipped_cloudstorage_paths,
         "sealed_file_count": manifest["file_count"],
         "manifest_sha256": manifest["manifest_sha256"],
         "seal_sidecar": seal_sidecar,

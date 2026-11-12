@@ -165,6 +165,22 @@ class TestMacOSXPCServiceCatalog(unittest.TestCase):
             self.assertTrue(mail_sup.exists())
             self.assertGreaterEqual(qres["sealed_file_count"], 1)
 
+            # Verify CloudStorage mount is NEVER touched even if 'drive' or 'all' is requested
+            cloud_mount = fake_home / "Library/CloudStorage/ProtonDrive-example-folder"
+            drive_cache = fake_home / "Library/Caches/ch.protonmail.drive"
+            cloud_mount.mkdir(parents=True)
+            drive_cache.mkdir(parents=True)
+            precious_file = cloud_mount / "important.bin"
+            precious_file.write_bytes(b"do-not-touch")
+
+            qdrive = quarantine_proton_library(
+                apps=["drive"], quarantine_dir=quar_dir, home_override=fake_home
+            )
+            self.assertTrue(cloud_mount.exists())
+            self.assertTrue(precious_file.exists())
+            self.assertFalse(drive_cache.exists())
+            self.assertEqual(len(qdrive["skipped_cloudstorage_paths"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
