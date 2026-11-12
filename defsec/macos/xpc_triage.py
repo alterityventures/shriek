@@ -313,6 +313,126 @@ def _disable_label(domain: str, label: str, protected: set[str]) -> tuple[bool, 
     return False, err or f"rc={rc}"
 
 
+CLEAN_BASELINE_PF_CONF = (
+    "# Clean standalone baseline PF configuration (zero vendor bypass anchors)\n"
+    "set skip on lo0\n"
+    'set fingerprints "/etc/pf.os"\n'
+    "scrub in all no-df random-id fragment reassemble\n"
+)
+
+
+def _restore_or_write_clean_etc_pf_conf() -> str:
+    etc_pf = Path("/etc/pf.conf")
+    if etc_pf.is_file():
+        ok, _ = syntax_check_pf(etc_pf.read_text(encoding="utf-8", errors="replace"))
+        if ok:
+            return "already_valid"
+    for cand in sorted(Path("/etc").glob("pf.conf.backup-*")):
+        try:
+            txt = cand.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        ok, _ = syntax_check_pf(txt)
+        if ok:
+            shutil.copy2(cand, etc_pf)
+            return f"restored_from_{cand.name}"
+    ok, detail = syntax_check_pf(CLEAN_BASELINE_PF_CONF)
+    if not ok:
+        raise RuntimeError(f"Baseline pf.conf failed syntax check: {detail}")
+    etc_pf.write_text(CLEAN_BASELINE_PF_CONF, encoding="utf-8")
+    os.chmod(etc_pf, 0o644)
+    return "wrote_clean_standalone_pf_conf"
+
+
+def purge_hermes_and_reset_pf(
+    backup_dir: Path,
+    uid: int | None = None,
+    remove_hermes_dir: bool = True,
+) -> dict[str, Any]:
+    """Stop, disable, SHA-256-quarantine, and remove all `.hermes` / `com.estate.*` persistence and repair `/etc/pf.conf`."""
+    _require_root()
+    catalog = load_catalog()
+    contam = catalog["contamination_and_orphans"]
+    target_uid = resolve_target_uid(uid)
+    target_home = resolve_target_home(target_uid)
+
+    quar_dir = backup_dir / "quarantine_hermes"
+    quar_dir.mkdir(parents=True, exist_ok=True)
+
+    etc_pf = Path("/etc/pf.conf")
+    if etc_pf.is_file():
+        shutil.copy2(etc_pf, quar_dir / "etc__pf.conf.corrupted")
+
+    hermes_dir = target_home / ".hermes"
+    hermes_scripts = hermes_dir / "scripts"
+    if hermes_scripts.is_dir():
+        dst_scripts = quar_dir / "USER__dot_hermes__scripts"
+        if dst_scripts.exists():
+            shutil.rmtree(dst_scripts)
+        shutil.copytree(hermes_scripts, dst_scripts, symlinks=True)
+
+    unloaded: list[str] = []
+    for dspec in contam["launchd_daemons"]:
+        lbl = dspec["label"]
+        plist_p = Path(dspec["plist"])
+        _run(["/bin/launchctl", "bootout", f"system/{lbl}"])
+        if plist_p.exists():
+            _run(["/bin/launchctl", "unload", "-w", str(plist_p)])
+        _run(["/bin/launchctl", "disable", f"system/{lbl}"])
+        unloaded.append(f"system/{lbl}")
+
+    quarantined_files: list[str] = []
+    for raw_p in contam["files_to_quarantine_and_remove"]:
+        p = Path(raw_p)
+        if p.is_file() or p.is_symlink():
+            safe_name = raw_p.lstrip("/").replace("/", "__")
+            shutil.copy2(p, quar_dir / safe_name, follow_symlinks=False)
+            p.unlink(missing_ok=True)
+            quarantined_files.append(raw_p)
+
+    for uaspec in contam.get("user_launch_agents", []):
+        lbl = uaspec["label"]
+        ua_p = target_home / uaspec["rel_plist"]
+        _run(["/bin/launchctl", "bootout", f"gui/{target_uid}/{lbl}"])
+        _run(["/bin/launchctl", "disable", f"gui/{target_uid}/{lbl}"])
+        _run(["/bin/launchctl", "disable", f"user/{target_uid}/{lbl}"])
+        unloaded.append(f"gui/{target_uid}/{lbl}")
+        if ua_p.is_file() or ua_p.is_symlink():
+            safe_name = "USER__" + uaspec["rel_plist"].replace("/", "__")
+            shutil.copy2(ua_p, quar_dir / safe_name, follow_symlinks=False)
+            ua_p.unlink(missing_ok=True)
+            quarantined_files.append(f"~/{uaspec['rel_plist']}")
+
+    hermes_dir_removed = False
+    if remove_hermes_dir and hermes_dir.exists():
+        _run(["/usr/bin/pkill", "-9", "-f", str(hermes_dir)])
+        shutil.rmtree(hermes_dir)
+        hermes_dir_removed = True
+
+    _run(["/sbin/pfctl", "-t", "zai", "-T", "kill"])
+    _run(["/sbin/pfctl", "-t", "zcode", "-T", "kill"])
+    _run(["/sbin/pfctl", "-F", "all"])
+    _run(["/sbin/pfctl", "-d"])
+
+    pf_repair_action = _restore_or_write_clean_etc_pf_conf()
+    pf_valid, _ = syntax_check_pf(etc_pf.read_text(encoding="utf-8", errors="replace"))
+
+    manifest = seal_tree(quar_dir, label="quarantined-hermes-and-corrupted-pf")
+    seal_sidecar = write_json_with_sidecar(quar_dir / "hermes-quarantine-seal.json", manifest)
+
+    return {
+        "status": "HERMES_PURGED_AND_PF_CONF_REPAIRED",
+        "unloaded_and_disabled": unloaded,
+        "quarantined_and_removed_files": quarantined_files,
+        "dot_hermes_directory_removed": hermes_dir_removed,
+        "etc_pf_conf_action": pf_repair_action,
+        "etc_pf_conf_syntax_valid": pf_valid,
+        "quarantine_dir": str(quar_dir),
+        "quarantine_manifest_sha256": manifest["manifest_sha256"],
+        "quarantine_seal_sidecar": seal_sidecar,
+    }
+
+
 def apply_live_pass(
     backup_dir: Path,
     uid: int | None = None,
@@ -328,51 +448,13 @@ def apply_live_pass(
 
     backup_info = create_rollback_backup(backup_dir, target_uid)
 
-    # 1. Quarantine and unload legacy root daemons & files
+    # 1. Quarantine and unload legacy root daemons & files + repair /etc/pf.conf
+    contam = catalog["contamination_and_orphans"]
+    hermes_res = purge_hermes_and_reset_pf(backup_dir=backup_dir, uid=target_uid, remove_hermes_dir=True)
+    unloaded_daemons = hermes_res["unloaded_and_disabled"]
+    quarantined_files = hermes_res["quarantined_and_removed_files"]
     quar_dir = backup_dir / "quarantine"
     quar_dir.mkdir(parents=True, exist_ok=True)
-    contam = catalog["contamination_and_orphans"]
-
-    unloaded_daemons: list[str] = []
-    for dspec in contam["launchd_daemons"]:
-        lbl = dspec["label"]
-        plist_p = Path(dspec["plist"])
-        if plist_p.exists():
-            _run(["/bin/launchctl", "bootout", f"system/{lbl}"])
-            _run(["/bin/launchctl", "unload", "-w", str(plist_p)])
-            unloaded_daemons.append(lbl)
-
-    quarantined_files: list[str] = []
-    for raw_p in contam["files_to_quarantine_and_remove"]:
-        p = Path(raw_p)
-        if p.is_file() or p.is_symlink():
-            safe_name = raw_p.lstrip("/").replace("/", "__")
-            shutil.copy2(p, quar_dir / safe_name, follow_symlinks=False)
-            p.unlink(missing_ok=True)
-            quarantined_files.append(raw_p)
-
-    target_home = resolve_target_home(target_uid)
-    for uaspec in contam.get("user_launch_agents", []):
-        lbl = uaspec["label"]
-        ua_p = target_home / uaspec["rel_plist"]
-        _run(["/bin/launchctl", "bootout", f"gui/{target_uid}/{lbl}"])
-        _run(["/bin/launchctl", "disable", f"gui/{target_uid}/{lbl}"])
-        _run(["/bin/launchctl", "disable", f"user/{target_uid}/{lbl}"])
-        if ua_p.is_file() or ua_p.is_symlink():
-            safe_name = "USER__" + uaspec["rel_plist"].replace("/", "__")
-            shutil.copy2(ua_p, quar_dir / safe_name, follow_symlinks=False)
-            ua_p.unlink(missing_ok=True)
-            quarantined_files.append(uaspec["rel_plist"])
-            unloaded_daemons.append(lbl)
-
-    # Restore clean stock /etc/pf.conf if current /etc/pf.conf has invalid syntax
-    etc_pf = Path("/etc/pf.conf")
-    if etc_pf.is_file():
-        valid_pf, _ = syntax_check_pf(etc_pf.read_text(encoding="utf-8", errors="replace"))
-        if not valid_pf:
-            backups = sorted(Path("/etc").glob("pf.conf.backup-*"))
-            if backups:
-                shutil.copy2(backups[0], etc_pf)
 
     # 2. Remove broken dangling symlinks in /usr/local/bin (only if target is missing!)
     removed_dangling_links: list[str] = []
@@ -802,11 +884,28 @@ def main(argv: list[str] | None = None) -> int:
     p_pq.add_argument("--quarantine-dir", required=True, type=Path, help="Destination directory for sealed quarantine copy")
     p_pq.add_argument("--uid", type=int, default=None, help="Target user UID")
 
+    p_ph = subs.add_parser(
+        "purge-hermes",
+        help="Stop, disable, SHA-256-quarantine, and remove com.estate.*, ai.hermes.gateway, .hermes, and repair /etc/pf.conf",
+    )
+    p_ph.add_argument("--backup-dir", default=Path("/var/root/shriek-macos-backup"), type=Path)
+    p_ph.add_argument("--uid", type=int, default=None, help="Target user UID")
+    p_ph.add_argument("--keep-hermes-dir", action="store_true", help="Keep ~/.hermes directory after unloading daemons")
+
     args = ap.parse_args(argv)
 
     try:
         if args.cmd == "audit":
             print(json.dumps(audit_host(uid=args.uid), indent=2, sort_keys=True))
+            return 0
+
+        if args.cmd == "purge-hermes":
+            res = purge_hermes_and_reset_pf(
+                backup_dir=args.backup_dir,
+                uid=args.uid,
+                remove_hermes_dir=not args.keep_hermes_dir,
+            )
+            print(json.dumps(res, indent=2, sort_keys=True))
             return 0
 
         if args.cmd == "proton-audit":

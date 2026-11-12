@@ -29,6 +29,9 @@ case "$CMD" in
     python3 -m defsec.macos.xpc_triage audit
     python3 -m defsec.macos.pfwall status
     ;;
+  purge-hermes)
+    python3 -m defsec.macos.xpc_triage purge-hermes "$@"
+    ;;
   proton-audit)
     python3 -m defsec.macos.xpc_triage proton-audit "$@"
     ;;
