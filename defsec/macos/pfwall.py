@@ -321,7 +321,7 @@ def render_pf_ruleset(
             )
         if pinned_dns_tcp:
             lines.append(
-                "pass out quick on $wan_if inet proto tcp from ($wan_if) to <shriek_dns> port 53 flags S/SA modulate state"
+                "pass out quick on $wan_if inet proto tcp from ($wan_if) to <shriek_dns> port 53 flags any keep state"
             )
         lines.append("")
 
@@ -337,8 +337,8 @@ def render_pf_ruleset(
     if gen_out_tcp:
         lines.extend(
             [
-                "# --- Explicitly Permitted Outbound TCP Ports ---",
-                f"pass out quick on $wan_if inet proto tcp from ($wan_if) to any port {_fmt_pf_set(gen_out_tcp)} flags S/SA modulate state",
+                "# --- Explicitly Permitted Outbound TCP Ports (flags any picks up live :443 streams cleanly) ---",
+                f"pass out quick on $wan_if inet proto tcp from ($wan_if) to any port {_fmt_pf_set(gen_out_tcp)} flags any keep state",
                 "",
             ]
         )

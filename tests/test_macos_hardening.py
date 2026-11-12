@@ -56,7 +56,7 @@ class TestMacOSPFWall(unittest.TestCase):
         self.assertIn("utun0", ruleset)
         self.assertIn("awdl0", ruleset)
         self.assertIn("table <shriek_dns> const { 9.9.9.9, 1.1.1.1 }", ruleset)
-        self.assertIn("port { 22, 443 } flags S/SA modulate state", ruleset)
+        self.assertIn("port { 22, 443 } flags any keep state", ruleset)
         self.assertNotIn("pass in quick on $wan_if inet proto tcp", ruleset)
 
         # Validate live against macOS /sbin/pfctl -nf!
