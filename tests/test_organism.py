@@ -15,8 +15,11 @@ from organism import (
     GermlineLedger,
     LabyrinthEngine,
     MeshFrame,
+    OrganCapability,
     OrganismConfig,
     ProvenanceError,
+    SporeSwarm,
+    SporeTicket,
     TamperError,
     ThymusGate,
 )
@@ -246,6 +249,48 @@ class TestExosomeAndThymusGate(unittest.TestCase):
             loaded = OrganismConfig.load_json(p)
             self.assertEqual(loaded.max_worker_context_tokens, 2048)
             self.assertEqual(loaded.base_observer_rate_hz, 0.5)
+
+
+class TestSporeSwarm(unittest.TestCase):
+    def test_single_use_qr_graft_capability_intersection_and_sever(self) -> None:
+        coaster = SporeSwarm(
+            node_id="home-coaster-01",
+            node_secret=b"home-coaster-sovereign-seed-0001",
+            capabilities=OrganCapability.GATE_WIRE | OrganCapability.WITNESS_LEDGER | OrganCapability.EXOSOME_PEER,
+        )
+        ticket = coaster.mint_spore_ticket(
+            current_slot=100,
+            ttl_slots=10,
+            allowed_caps=OrganCapability.SENSE_RF | OrganCapability.EXOSOME_PEER,
+        )
+        uri = ticket.to_compact_uri()
+        parsed = SporeTicket.from_compact_uri(uri)
+
+        # Graft a plug-in ESP32 RF puck (requests SENSE_RF | GATE_WIRE -> receives only SENSE_RF)
+        edge = coaster.accept_graft(
+            parsed,
+            child_node_id="hallway-puck-01",
+            child_pubkey_hex="aa" * 32,
+            requested_caps=OrganCapability.SENSE_RF | OrganCapability.GATE_WIRE,
+            current_slot=104,
+        )
+        self.assertEqual(edge.capabilities, OrganCapability.SENSE_RF)
+        self.assertEqual(len(coaster.active_organs(OrganCapability.SENSE_RF)), 1)
+        self.assertEqual(len(coaster.active_organs(OrganCapability.GATE_WIRE)), 0)
+
+        # Replay of single-use SporeTicket MUST fail closed
+        with self.assertRaises(ValueError):
+            coaster.accept_graft(
+                parsed,
+                child_node_id="evil-clone",
+                child_pubkey_hex="bb" * 32,
+                requested_caps=OrganCapability.SENSE_RF,
+                current_slot=105,
+            )
+
+        # Unilateral declared-consent sever zeroes the edge immediately
+        self.assertTrue(coaster.sever_edge("hallway-puck-01"))
+        self.assertEqual(len(coaster.active_organs(OrganCapability.SENSE_RF)), 0)
 
 
 if __name__ == "__main__":

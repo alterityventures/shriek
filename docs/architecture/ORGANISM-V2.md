@@ -129,3 +129,18 @@ Shriek wraps commodity consumer devices from **outside** as invisible household 
    - When $\ge 2$ convergence axes fire (e.g., blocked remote-desktop fetch during a phone call, or `3 AM` background upload while tablet HID/BLE rhythm is asleep), the puck throttles/quarantines the flow locally, seals the Umbra forensic span, and emits a `96-byte` mesh frame to a trusted family steward — **never** a panic dialog on her screen.
    - Incoming **Exosomes** from the wider mesh immunize her puck against new phishing/scam infrastructure automatically while keeping 100% of her life local.
 
+---
+
+## 9. Symbiotic IoT — Swarmable Spores & Declared-Consent Grafting
+
+Commercial IoT spreads effortlessly because everything phones home to a vendor cloud (`evil by default`). Traditional self-hosted security fails to spread because SSH/PKI ceremonies are miserable. [`organism/spore.py`](../../organism/spore.py) makes pucks and sensors **effortlessly transferable and swarmable with zero cloud and zero central master**:
+
+1. **Physical / OOB `SporeTicket` Introduction (`shriek-spore://v2/...`)**:
+   - Hand a `$15` `ESP32-C6` wall-plug sensor or `$85` Coaster gate to a friend; scan one short-lived QR / NFC / USB `SporeTicket` (`single-use`, capability-scoped, slot-expiring).
+2. **Sovereign Pairwise Grafting (No Master Key Leakage)**:
+   - Redeeming a ticket derives a **dyad-only pairwise key** (`BLAKE2b` KDF) and intersects the ticket's allowed `OrganCapability` bitmask (`SENSE_RF`, `GATE_WIRE`, `WITNESS_LEDGER`, `EXOSOME_PEER`, `STEWARD_ALERT`) with the puck's hardware capabilities.
+   - Plug `3` `ESP32` spores into wall sockets around a house and they auto-graft as peripheral RF eyes/ears; gift a Coaster to another household and it grafts purely on `EXOSOME_PEER | STEWARD_ALERT` (shared immunity, zero raw traffic crossing between homes).
+3. **Unilateral Open Exit (`sever_edge`)**:
+   - Every kinship edge is explicit and declared: either node can call `sever_edge()` at any tick to zero the dyad key immediately with zero permission ceremony and zero broken local functionality.
+
+
