@@ -136,7 +136,7 @@ class TestMacOSPFWall(unittest.TestCase):
             vpn_udp_ports=[51820],
             out_tcp=[22, 53, 443],
             out_udp=[53, 123],
-            dns_servers=["10.64.0.1"],
+            dns_servers=["10.64.0.1", "100.64.0.0/26"],
         )
         self.assertIn('wan_if = "en5"', pinned)
         self.assertIn("table <shriek_vpn_peers> const { 185.213.154.68, 146.70.201.2 }", pinned)
@@ -144,9 +144,10 @@ class TestMacOSPFWall(unittest.TestCase):
             "pass out quick on $wan_if inet proto udp from ($wan_if) to <shriek_vpn_peers> port 51820 keep state",
             pinned,
         )
+        self.assertIn("to 10.64.0.1 port 1337 flags any keep state", pinned)
         # Physical WAN must NOT pass general TCP 443 or plaintext DNS 53 when pinned!
         self.assertNotIn("pass out quick on $wan_if inet proto tcp", pinned)
-        self.assertIn("table <shriek_dns> const { 10.64.0.1 }", pinned)
+        self.assertIn("table <shriek_dns> const { 10.64.0.1, 100.64.0.0/26 }", pinned)
         self.assertIn("awdl0", pinned)
         ok_pinned, msg_pinned = syntax_check_pf(pinned)
         self.assertTrue(ok_pinned, msg=f"pfctl -nf rejected pinned Mullvad ruleset: {msg_pinned}")

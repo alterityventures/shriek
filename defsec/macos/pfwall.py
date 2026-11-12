@@ -476,7 +476,14 @@ def render_pf_ruleset(
         lines.append("")
 
         utun_set = _fmt_pf_set(UTUN_IFACES)
-        lines.append("# --- Inner Mullvad Tunnel Egress Policy (utun0..utun15) ---")
+        lines.extend(
+            [
+                "# --- Inner Mullvad Tunnel Egress Policy (utun0..utun15) ---",
+                "# Allow Mullvad Post-Quantum (ML-KEM + McEliece) PSK handshake to internal tunnel gateway",
+                f"pass out quick on {utun_set} inet proto tcp from any to 10.64.0.1 port 1337 flags any keep state",
+                "",
+            ]
+        )
         if dns_servers and (pinned_dns_udp or pinned_dns_tcp):
             lines.append("table <shriek_dns> const { " + ", ".join(dns_servers) + " }")
             if pinned_dns_udp:
