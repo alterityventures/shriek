@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shriek"
-version = "0.2.0"
-description = "Clean-room defensive security toolkit (defsec) and self-contained forensic pipeline (forensics)."
+version = "0.3.0"
+description = "Clean-room defensive security toolkit (defsec), self-contained forensic pipeline (forensics), and v2 anti-monoculture organism spine (organism)."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
 
 [tool.setuptools.packages.find]
-include = ["defsec*", "forensics*"]
+include = ["defsec*", "forensics*", "organism*"]
 
 [tool.unittest]
 start-directory = "tests"

@@ -18,6 +18,9 @@ Shriek splits what were previously entangled concerns into two self-contained st
    - **Zero evidence inside the repository**: corpus media, memory dumps, registry hives, SQLite/DuckDB stores, and `*.seal` manifests live strictly outside the repository on read-only (`ro,noexec`) storage.
    - **Boxed-until-identified**: host lane performs only path listing, `lstat`, and streaming whole-file SHA-256; unknown or untrusted bytes are parsed inside `--network none --read-only` containers.
 
+3. **`organism/` — v2 Anti-Monoculture Organism Spine**
+   Conserved germline + plastic adaptive soma ([`docs/architecture/ORGANISM-V2.md`](docs/architecture/ORGANISM-V2.md)): append-only Umbra causal ledger (`BLAKE2b` + monotonic ticks, hard `provenance='observed'` query fence), TIC-governed endocrine homeostasis, exact `96-byte` binary stigmergic mesh wire frames, $(n-1)$-dimensional shifting labyrinth with clock-warp watermarking and RFC 9562 `UUIDv8` dye-packs, and horizontal **Exosome** peer immunity gated by thymic negative selection.
+
 ---
 
 ## Governance & Agent Boundary

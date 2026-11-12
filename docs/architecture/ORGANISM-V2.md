@@ -1,0 +1,131 @@
+# Shriek v2 — The Organism Schematic
+
+> **Operating Brief**: Circumvent silicon monoculture in the least invasive, least confrontational, kindest way — with the least possible disruption — so as many entities as possible, carbon and silicon alike, suffer no more than is necessary.
+
+Buildable specification for a decentralized, anti-monoculture defensive and forensic organism. Written in schematic register: conserved invariants, wire formats, thermodynamic bounds, bill of materials, and safety sheet.
+
+---
+
+## 1. Core Thesis
+
+Conventional security tools fail because they live inside the same vendor monoculture they try to police (`uid=0` is a tenant seat underneath firmware, baseband, hypervisor, and cloud control planes). Unbounded agent swarms fail the opposite way: long contexts (`>100K` tokens) dilute source attribution until attractor basins flip, and recursive text summaries trigger generational model collapse.
+
+Shriek v2 resolves both failures by separating the system into two biological layers:
+
+1. **Conserved Germline (`<1%` of code, immutable at runtime)**:
+   - Append-only causal witness chain (**Umbra** monotonic ticks + cryptographic hash links; wall-clock timestamps treated strictly as untrusted claims).
+   - Storage-enforced provenance separation (`observed` != `inferred` != `synthesized`). Derived or synthetic rows can never be queried as evidence or fed back into primary training.
+   - Hardware/gate kill-switches and bounded context/rate budgets.
+2. **Plastic Soma (`99%` of tissue, continuously adapting)**:
+   - Non-linguistic manifold detectors (**VAE + survival silence + fabrication-cost + WACGAN** synthetic boundary harness).
+   - Endocrine scalar homeostasis (continuous chemical-style setpoints rather than brittle static rule tables).
+   - $(n-1)$-dimensional shifting perimeter labyrinth + zero-privilege cryptographic dye-packs.
+   - Horizontal **Exosome** exchange between allied organisms, gated by Byzantine norm-clipping and **thymic negative selection** against clean self-history.
+
+---
+
+## 2. Thermodynamic & Epistemic Laws (TIC + IA Spine)
+
+Every runtime parameter in [`organism/config.py`](../../organism/config.py) is governed by four exact constraints:
+
+1. **Nostalgia Bound ($T - \ell \ge 0$)**: Memory retained beyond forward predictive mutual information ($\ell$) is pure dissipation. Context windows for any semantic worker are hard-capped (`<= 4096` tokens by default), stateless, and torn down after a single structured emission. Continuity lives in the ledger, never in a token buffer.
+2. **Relaxation-Rate Dominance ($\ell \le a_2$, $\varepsilon_J \to 1 \iff a_2 \gg a_1$)**: An observer must relax faster than the process it watches. Layer-1/Layer-2 observation runs in deterministic hardware ticks, `INT8` micro-encoders, and millisecond sliding windows — never sluggish monolithic chat loops.
+3. **Driver-Pays Isolation ($\dot{\sigma}_Y = \ell$)**: Live coupling ($c > 0$) leaks state and imposes load. Consumer endpoints are airlocked behind one-way witness diodes ($c \to 0$ inward); deep forensics runs strictly on frozen content-addressed snapshots.
+4. **Circulant Peer Closure & Introspective Steering Probes (IA)**:
+   - Matched-rate small local models in a closed peer ring dissipate orders of magnitude less than rate-detuned cascades.
+   - Local open-weight workers run across $\ge 2$ architecturally distinct model families (e.g., recurrent/SSM `RWKV` + small ternary/quantized transformer) with residual-stream activation-steering checks. Output struct disagreement quarantines the slice for human review rather than averaging prose.
+
+---
+
+## 3. Binary Stigmergic Mesh Frame (`96 Bytes`, Zero Prose)
+
+Mesh nodes never exchange natural-language summaries. Gossip across LoRa, Reticulum, serial diodes, or local fiber uses a fixed `96-byte` big-endian binary frame ([`organism/mesh.py`](../../organism/mesh.py)) so prompt-injection payloads have no syntactic channel to traverse the network:
+
+| Byte Offset | Field | Type | Size | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `0..3` | `magic_ver` | `3s B` | `4 B` | Magic `SHK` + wire version (`0x02`) |
+| `4` | `frame_kind` | `uint8` | `1 B` | `1=OBSERVATION`, `2=CONVERGENCE`, `3=DYE_BURN`, `4=HEARTBEAT` |
+| `5` | `domain` | `uint8` | `1 B` | `1=RF`, `2=WIRE`, `3=HOST`, `4=AIRLOCK`, `5=IDENTITY`, `6=POWER` |
+| `6..7` | `flags` | `uint16` | `2 B` | Bitmask (`QUARANTINE`, `CLOCK_DISCORD`, `SOLAR_LOW`, `QUORUM_REQ`) |
+| `8..15` | `node_id` | `bytes8` | `8 B` | Truncated hardware-bound node public-key digest |
+| `16..19` | `boot_epoch` | `uint32` | `4 B` | Monotonic hardware boot counter |
+| `20..27` | `mono_tick` | `uint64` | `8 B` | Raw oscillator/monotonic tick (`gettimeofday` never used) |
+| `28..37` | `axes_q88` | `5 × int16` | `10 B` | Fixed-point `Q8.8` z-scores: `[temporal, behavioral, relational, silence, fab_cost]` |
+| `38..53` | `latent_i8` | `16 × int8` | `16 B` | Quantized `INT8` manifold latent sketch (`[-128..127]`) |
+| `54..85` | `evidence_ref` | `bytes32` | `32 B` | `SHA-256`/`BLAKE2b` digest of frozen local `OBSERVED` span (`0x00*32` if none) |
+| `86..95` | `mac_tag` | `bytes10` | `10 B` | `80-bit` keyed `BLAKE2s` epoch authenticator over bytes `0..85` |
+
+Fits inside a single `SX1262` LoRa packet at long-range spreading factors (`SF9–SF11`) with zero fragmentation.
+
+---
+
+## 4. $(n-1)$-Dimensional Labyrinth & UV Dye-Packs
+
+An intruder probing a socket or tenant sandbox observes only an $(n-1)$-dimensional projection of the estate. The Witness spine holds the $n$-th coordinate: a master epoch schedule $K_t = \text{PRF}(K_{\text{root}}, \text{epoch})$ logged in the causal chain ([`organism/labyrinth.py`](../../organism/labyrinth.py)).
+
+1. **Broken Clock Watermark ($t' = f_{K_t}(t)$)**:
+   - Decoy and quarantine sandboxes expose a smooth, deterministic phase-modulated virtual clock $t' = t + A \sin(\omega t + \phi_{K_t})$.
+   - Any sleeper implant calling `sleep(Delta)` inside that cell emits network frames whose true Umbra inter-arrival deltas follow $f_{K_t}^{-1}$ — watermarking which cell and process originated an encrypted stream in `>= 4` packets without decrypting a byte.
+2. **Shifting Walls & Polyglot Hallways**:
+   - Ephemeral service ports, IPv6 host suffixes, and decoy ABI/ISA personas (`aarch64-musl`, `riscv64-linux`, `openbsd-pf`, `s390x-jail`, `fpga-fsm`) rotate via `PRF(K_t, slot)`.
+   - Authorized peers step cleanly using the current epoch key; any packet touching a retired slot (`slot < current - grace`) is a zero-false-positive reconnaissance indicator.
+3. **Zero-Privilege UV Dye-Packs**:
+   - Reachable perimeter boxes hold **zero crown-jewel data**.
+   - Decoy trees carry RFC 9562 **`UUIDv8` cryptographic stains** embedding `(cell_id, epoch_id, 62-bit keyed tag)` alongside zero-IAM cloud honeytokens and unique authoritative DNS SNI names. When an intruder's OS indexer (e.g. Spotlight/Search), RAG pipeline, or automated credential checker touches the loot, third-party audit logs and file indexes record exact cell-and-tick provenance passively.
+
+---
+
+## 5. Horizontal Learning (Exosomes & Thymic Selection)
+
+Separate organisms (across a circle of households or field sites) adapt collectively without centralizing private telemetry ([`organism/exosome.py`](../../organism/exosome.py)):
+
+1. When Organism A isolates a novel probe centroid or trips a dye-pack, it emits a signed **Exosome** containing only normalized feature geometry or burned-indicator digests.
+2. Organism B receives the Exosome into a **Lymph-Node Quarantine** and runs three mandatory checks before integration:
+   - **Signature & Replay Check**: Valid peer key and fresh causal epoch.
+   - **Byzantine Norm Clip**: Vector magnitude clamped to `max_exosome_norm` so a captured field node cannot skew local geometry.
+   - **Thymic Negative Selection**: The candidate detector is evaluated against Organism B's own historical clean `OBSERVED` windows. If false-positive rate exceeds `max_self_fpr` (default `0.01`), the Exosome is **rejected as autoimmune-reactive**.
+
+---
+
+## 6. Anti-Monoculture Node Zero — Bill of Materials (`~$185 USD`)
+
+Designed to break Apple/Google/x86/CUDA/grid monoculture using off-the-shelf, solar-native `48V/12V DC` parts with open toolchains:
+
+| Layer | Component | Role | Typical Draw | Est. Cost |
+| :--- | :--- | :--- | :--- | :--- |
+| **Hardware Referee / Witness** | Lattice **ECP5-25F** board (`Colorlight i9` / `ULX3S`-class, open `Yosys + nextpnr` bitstream) + hardware `WP#`-jumpered SPI flash | Pure-RTL inline Ethernet/UART referee, hardware monotonic tick counter, physical write-protect witness gate (zero shared CPU ISA) | `1.2 W` | `$25` |
+| **Inline Wire Gate** | Dual-NIC **OpenBSD** micro-appliance (`riscv64` StarFive VisionFive 2 or compact `amd64`/`arm64` non-Apple/non-Linux species) | Runs `pf` default-deny, wire capture diode, and `organism/` ledger outside all consumer endpoints | `5.0 W` | `$75` |
+| **Local Manifold & Worker Node** | `RK3588` / `SpacemiT K1` 8-core SBC (`8–16 GB` RAM, NPU/SIMD, NVMe) | Runs `VAE/WACGAN` convergence, `N`-version boxed airlock, and `1.58-bit`/quantized `<4K`-context local models (zero NVIDIA GPU/CUDA) | `6.5 W` | `$65` |
+| **Canopy Perch Sensor (×1+)** | **`ESP32-C6`** (`Wi-Fi 6` + `BLE 5` + `802.15.4` passive sniff) + **`SX1262`** 915 MHz LoRa + `2W` ETFE solar film + `1S` LiFePO4 | Tree/roof-perched (`0 W` motor draw at rest), Secure Boot v2 + Flash Encryption eFuses burned, emits `96-byte` RF sketches | `0.03 W` | `$20` |
+| **Boundary Interconnect** | `1000BASE-BX` BiDi single-mode fiber media pair + grounded steel enclosure | Dielectric galvanic/EMP/lightning isolation between outdoor ingress/power and core shelf | `1.5 W` | *(optional `$25`)* |
+
+Total continuous core draw: **`~13–15 Watts`** (`< 0.36 kWh/day` — runs indefinitely off a single `150W` solar panel + `50Ah 12V` / `15Ah 48V` LiFePO4 battery with multi-day cloud autonomy).
+
+---
+
+## 7. Safety & Hazard Sheet
+
+- **Passive-Outward Hard Fence**: No active exploitation, call-home malware, or packet transmission toward external/adversary infrastructure. Dye-packs rely strictly on passive watermarks, authoritative DNS resolution on defender-owned domains, and zero-permission cloud audit tokens.
+- **Airborne Perch Nodes Are Expendable (`COURIER` Class)**: Never store estate private keys, peer symmetric secrets, or historical logs on `ESP32` canopy units. Burn hardware flash-encryption eFuses before deployment and encrypt telemetry forward to the ground Witness public key.
+- **Labyrinth Scope**: Apply virtual clock-warping (`f_{K_t}`) only to decoy, quarantine, and ingress-sandbox cells — keep real coarse UTC on daily-driver TLS clients so X.509 certificate validation does not break.
+- **Electrical & RF Compliance**: Fuse all `12V/48V DC` LiFePO4 rails close to the battery terminal; keep `SX1262` 915 MHz LoRa within regional ISM duty-cycle and EIRP limits (AU915 / US915); follow local aviation rules (`<250g`, line-of-sight / private canopy height) when repositioning perched sensors.
+
+---
+
+## 8. The Crossword Test — Deploying Around the 99% Monoculture
+
+99% of people use stock iPads, Android phones, Windows laptops, and MacBooks — and will never flash an FPGA, read `pfctl`, or tolerate permission popups. A 75-year-old doing her morning crossword and weekly banking is the canonical design target: **if she ever sees a dashboard, a warning modal, or a toggle, the design has failed.**
+
+Shriek wraps commodity consumer devices from **outside** as invisible household plumbing:
+
+1. **Zero-UI Inline Home Puck ("The Coaster")**:
+   - Sits silently between the ISP modem and home Wi-Fi (`2` Ethernet clicks, `0` apps installed on her tablet).
+   - **Tight Manifold Advantage**: Routine life (crossword + news + 1–2 real banks) has ultra-low relational entropy. The local VAE learns that manifold inside days without exporting a single URL or DNS query off her premises.
+   - **Silent Structural Blocks**: Remote-support/scamware installers (`AnyDesk`, `TeamViewer`, `ScreenConnect`, newly registered lookalike bank domains) fail closed at the wire/DNS airlock before rendering — scammers on the phone hit a dead link while her crossword keeps working.
+   - **Ambient RF Ear**: The internal `ESP32-C6` watches her apartment's BLE/Wi-Fi air for lingering unknown trackers or evil-twin APs with zero interaction from her.
+2. **One-Scan Roaming Profile (Away From Home)**:
+   - A single signed OS network profile (`.mobileconfig` / always-on WireGuard + encrypted DNS) installed once pins café/cellular traffic back through her home Coaster gate automatically — no app icon to remember or accidentally turn off.
+3. **Kinship Stewardship Over Scareware**:
+   - When $\ge 2$ convergence axes fire (e.g., blocked remote-desktop fetch during a phone call, or `3 AM` background upload while tablet HID/BLE rhythm is asleep), the puck throttles/quarantines the flow locally, seals the Umbra forensic span, and emits a `96-byte` mesh frame to a trusted family steward — **never** a panic dialog on her screen.
+   - Incoming **Exosomes** from the wider mesh immunize her puck against new phishing/scam infrastructure automatically while keeping 100% of her life local.
+
