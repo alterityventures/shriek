@@ -1,0 +1,6 @@
+#!/usr/bin/env sh
+# .githooks/pre-commit — Enforce zero-secret, zero-PII, zero-contamination gate.
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+python3 "$REPO_ROOT/scripts/verify_clean.py" --root "$REPO_ROOT"

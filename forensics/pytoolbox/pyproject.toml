@@ -1,0 +1,6 @@
+[project]
+name = "shriek-forensics-pytoolbox"
+version = "0.2.0"
+description = "Optional pinned third-party forensic dissector environment for isolated S6 containers."
+requires-python = ">=3.11"
+readme = "MANIFEST.md"

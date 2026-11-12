@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shriek"
+version = "0.2.0"
+description = "Clean-room defensive security toolkit (defsec) and self-contained forensic pipeline (forensics)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools.packages.find]
+include = ["defsec*", "forensics*"]
+
+[tool.unittest]
+start-directory = "tests"
+pattern = "test_*.py"
