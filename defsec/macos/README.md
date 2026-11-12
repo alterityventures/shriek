@@ -42,6 +42,19 @@ sudo ./defsec/macos/shriek_macos_lockdown.sh pf-confirm
 
 *Need inbound SSH (`22`) temporarily?* Pass `--in-tcp 22`. *Need total airgap during volatile evidence examination?* Run `sudo ./defsec/macos/shriek_macos_lockdown.sh pf-panic`. *Watch dropped packets live:* `sudo tcpdump -n -e -ttt -i pflog0`.
 
+### Hostile Public / Hotel Network Mode (`travel-on` / `travel-captive` / `travel-off`)
+
+When wired Ethernet is unavailable and you must join an untrusted hotel, airport, or conference network:
+
+```bash
+sudo ./defsec/macos/shriek_macos_lockdown.sh travel-on
+```
+
+- Arms `--profile hostile-wifi` on `en0` **before** powering on the Wi-Fi radio (zero pre-join exposure), while keeping `--iface auto` (`prefer_wired=True`) so plugging in any USB-C/Thunderbolt Ethernet adapter (`en3`, `en4`, `en5`, `en7`, `en8`, ...) still automatically takes priority within ~2s.
+- Enforces bidirectional `<shriek_hostile_lan>` L3 isolation (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10` blocked both in and out), drops all inbound ICMP, sets anti-MITM kernel sysctls (`accept_rtadv=0`, `drop_redirect=1`, `ip.redirect=0`, `tcp.blackhole=2`, `udp.blackhole=1`), and restricts outer `$wan_if` strictly to `UDP { 443, 51820 }` + root-only (`user root`) `TCP 443` for Mullvad WireGuard/QUIC/UDP-over-TCP.
+- If a hotel captive portal blocks initial tunnel establishment, open a self-expiring 90-second login window (`sudo ./defsec/macos/shriek_macos_lockdown.sh travel-captive 90`), authenticate in a disposable browser profile, and let it auto-relock + flush states (or re-run `travel-on` immediately).
+- When finished traveling, run `sudo ./defsec/macos/shriek_macos_lockdown.sh travel-off` to power off `en0` and return strictly to `--iface auto-wired --profile mullvad`.
+
 ---
 
 ### Step 2 — Purge Orphaned `ProtonVPN` SystemExtensions & Disable ~220 Apple XPC Services (2-Minute SIP Window)

@@ -65,6 +65,43 @@ case "$CMD" in
   pf-down)
     python3 -m defsec.macos.pfwall down
     ;;
+  travel-on)
+    # Arm hostile-wifi PF wall FIRST (before associating to untrusted AP), disable IPv6 on Wi-Fi, then power on en0
+    /usr/sbin/networksetup -setv6off "Wi-Fi" 2>/dev/null || true
+    /sbin/ifconfig awdl0 down 2>/dev/null || true
+    /sbin/ifconfig llw0 down 2>/dev/null || true
+    python3 -m defsec.macos.pfwall apply \
+      --iface auto \
+      --profile hostile-wifi \
+      --out-tcp 22,53,443 \
+      --out-udp 53,123 \
+      --dns-servers 10.64.0.1,100.64.0.0/26 \
+      --confirm-within 0 \
+      --flush-states \
+      "$@"
+    python3 -m defsec.macos.pfwall install-daemon
+    /usr/sbin/networksetup -setairportpower en0 on 2>/dev/null || true
+    ;;
+  travel-captive)
+    SECS="${1:-90}"
+    python3 -m defsec.macos.pfwall captive-window --seconds "$SECS"
+    ;;
+  travel-off)
+    # Power off Wi-Fi radio and return strictly to wired-only Ethernet + Mullvad OpenBSD profile
+    /usr/sbin/networksetup -setairportpower en0 off 2>/dev/null || true
+    /sbin/ifconfig awdl0 down 2>/dev/null || true
+    /sbin/ifconfig llw0 down 2>/dev/null || true
+    python3 -m defsec.macos.pfwall apply \
+      --iface auto-wired \
+      --profile mullvad \
+      --out-tcp 22,53,443 \
+      --out-udp 53,123 \
+      --dns-servers 10.64.0.1,100.64.0.0/26 \
+      --confirm-within 0 \
+      --flush-states \
+      "$@"
+    python3 -m defsec.macos.pfwall install-daemon
+    ;;
   phase1-live)
     BACKUP_DIR="/var/root/shriek-macos-backup"
     if [[ $# -ge 1 && "$1" != --* ]]; then
@@ -97,6 +134,9 @@ Usage: shriek_macos_lockdown.sh <command> [options]
   pf-status                       Show active PF state and rules
   pf-panic                        Total airgap drop (blocks 100% of non-loopback traffic)
   pf-down                         Disable PF (`pfctl -d`)
+  travel-on      [extra flags]    Arm zero-LAN hostile-wifi Mullvad profile BEFORE enabling Wi-Fi radio
+  travel-captive [seconds=90]     Open self-expiring 90s captive-portal login window, then auto-relock + flush
+  travel-off     [extra flags]    Power off Wi-Fi radio and restore wired-only auto-wired Mullvad profile
   phase1-live [backup_dir] [...]  Quarantine .hermes daemons/agents, disable 3rd-party bloat, lock pmset/AWDL
   phase2-sip-off [--keep-icloud]  Purge orphaned ProtonVPN/Tailscale SystemExtensions + disable ~250 Apple XPCs
   rollback [backup_dir]           Restore pre-hardening launchd & /etc/pf.conf state

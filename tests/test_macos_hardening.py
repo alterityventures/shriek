@@ -12,6 +12,7 @@ from defsec.macos.pfwall import (
     discover_wifi_ifaces,
     parse_ip_list,
     parse_port_list,
+    render_captive_portal_ruleset,
     render_panic_ruleset,
     render_pf_ruleset,
     syntax_check_pf,
@@ -152,7 +153,7 @@ class TestMacOSPFWall(unittest.TestCase):
         ok_pinned, msg_pinned = syntax_check_pf(pinned)
         self.assertTrue(ok_pinned, msg=f"pfctl -nf rejected pinned Mullvad ruleset: {msg_pinned}")
 
-        # 2. Unpinned Mullvad profile (allows WG UDP 51820 + API/WG-over-TCP 443 on WAN, forces DNS/SSH/NTP inside utun)
+        # 2. Unpinned Mullvad profile (allows WG UDP 51820 + root-only API/WG-over-TCP 443 on WAN, forces DNS/SSH/NTP inside utun)
         unpinned = render_pf_ruleset(
             iface="en8",
             profile="mullvad",
@@ -161,8 +162,65 @@ class TestMacOSPFWall(unittest.TestCase):
             dns_servers=["10.64.0.1"],
         )
         self.assertIn('wan_if = "en8"', unpinned)
+        self.assertIn(
+            "pass out quick on $wan_if inet proto tcp from ($wan_if) to any port 443 user root flags any keep state",
+            unpinned,
+        )
         ok_unp, msg_unp = syntax_check_pf(unpinned)
         self.assertTrue(ok_unp, msg=f"pfctl -nf rejected unpinned Mullvad ruleset: {msg_unp}")
+
+    def test_hostile_wifi_and_captive_portal_profiles_validate_with_pfctl(self) -> None:
+        hostile = render_pf_ruleset(
+            iface="en0",
+            profile="hostile-wifi",
+            out_tcp=[22, 53, 443],
+            out_udp=[53, 123],
+            in_tcp=[22],  # Must be stripped automatically on hostile-wifi
+            dns_servers=["10.64.0.1", "100.64.0.0/26"],
+        )
+        self.assertIn("# Profile                 : hostile-wifi", hostile)
+        self.assertNotIn("pass in quick on $wan_if inet proto tcp", hostile)
+        self.assertIn("block drop in log quick on $wan_if inet proto icmp all", hostile)
+        self.assertIn("192.168.0.0/16", hostile)
+        self.assertIn("block drop in log quick on $wan_if inet from <shriek_hostile_lan> to any", hostile)
+        self.assertIn("block return out log quick on $wan_if inet from any to <shriek_hostile_lan>", hostile)
+        self.assertIn(
+            "pass out quick on $wan_if inet proto udp from ($wan_if) to any port { 443, 51820 } keep state",
+            hostile,
+        )
+        self.assertIn(
+            "pass out quick on $wan_if inet proto tcp from ($wan_if) to any port 443 user root flags any keep state",
+            hostile,
+        )
+        self.assertIn("to 10.64.0.1 port 1337 flags any keep state", hostile)
+        ok_hostile, msg_hostile = syntax_check_pf(hostile)
+        self.assertTrue(ok_hostile, msg=f"pfctl -nf rejected hostile-wifi ruleset: {msg_hostile}")
+
+        # Verify --iface auto still strictly prefers wired Ethernet en4 over Wi-Fi en0 whenever wired is present
+        hwports = "Hardware Port: Wi-Fi\nDevice: en0\n\nHardware Port: USB LAN\nDevice: en4\n"
+        both_netstat = (
+            "Destination        Gateway            Flags               Netif Expire\n"
+            "default            10.20.0.1          UGScg                 en0\n"
+            "default            192.168.1.1        UGScIg                en4\n"
+        )
+        self.assertEqual(
+            detect_default_route_iface(
+                prefer_wired=True,
+                allow_wifi=True,
+                route_output="interface: en0\n",
+                netstat_output=both_netstat,
+                scutil_output="",
+                hwports_output=hwports,
+            ),
+            "en4",
+        )
+
+        captive = render_captive_portal_ruleset("en0")
+        self.assertNotIn("pass in quick on $wan_if inet proto tcp", captive)
+        self.assertIn("block drop log quick inet6 all", captive)
+        self.assertIn("block drop in log quick on $wan_if inet proto icmp all", captive)
+        ok_cap, msg_cap = syntax_check_pf(captive)
+        self.assertTrue(ok_cap, msg=f"pfctl -nf rejected captive-portal ruleset: {msg_cap}")
 
 
 class TestMacOSXPCServiceCatalog(unittest.TestCase):

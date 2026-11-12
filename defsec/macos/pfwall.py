@@ -35,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -97,10 +98,42 @@ MARTIANS = (
     "255.255.255.255/32",
 )
 
+HOSTILE_LAN_AND_BOGONS = (
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+    "255.255.255.255/32",
+)
+
+HOSTILE_NET_SYSCTLS: tuple[tuple[str, str], ...] = (
+    ("net.inet.icmp.drop_redirect", "1"),
+    ("net.inet.ip.redirect", "0"),
+    ("net.inet.ip.sourceroute", "0"),
+    ("net.inet.ip.accept_sourceroute", "0"),
+    ("net.inet.icmp.bmcastecho", "0"),
+    ("net.inet.icmp.maskrepl", "0"),
+    ("net.inet.tcp.blackhole", "2"),
+    ("net.inet.udp.blackhole", "1"),
+    ("net.inet.ip.forwarding", "0"),
+)
+
 ETC_PF_CONF = Path("/etc/pf.conf")
 ETC_SHRIEK_PF_CONF = Path("/etc/pf.shriek.conf")
 ETC_SHRIEK_PF_STATE = Path("/etc/shriek-pf-policy.json")
 DEADMAN_PID_FILE = Path("/var/run/shriek-pf-deadman.pid")
+CAPTIVE_UNTIL_FILE = Path("/var/run/shriek-pf-captive.until")
+CAPTIVE_CONF_FILE = Path("/var/run/shriek-pf-captive.conf")
 BACKUP_PF_CONF = Path("/etc/pf.conf.pre-shriek.backup")
 LAUNCHD_PLIST_PATH = Path("/Library/LaunchDaemons/org.shriek.pfwall.plist")
 INSTALLED_BIN_PATH = Path("/usr/local/sbin/shriek-pfwall")
@@ -340,17 +373,21 @@ def render_pf_ruleset(
 ) -> str:
     """Render a standalone default-deny Darwin/OpenBSD `pf.conf` with zero Apple bypass anchors."""
     iface = validate_iface(iface)
-    if profile not in ("direct", "mullvad"):
-        raise ValueError(f"Unsupported PF profile {profile!r}; expected 'direct' or 'mullvad'")
-    is_mullvad = profile == "mullvad"
+    if profile not in ("direct", "mullvad", "hostile-wifi"):
+        raise ValueError(
+            f"Unsupported PF profile {profile!r}; expected 'direct', 'mullvad', or 'hostile-wifi'"
+        )
+    is_hostile_wifi = profile == "hostile-wifi"
+    is_mullvad = profile in ("mullvad", "hostile-wifi")
 
-    in_tcp = sorted(set(in_tcp or []))
-    in_udp = sorted(set(in_udp or []))
+    in_tcp = [] if is_hostile_wifi else sorted(set(in_tcp or []))
+    in_udp = [] if is_hostile_wifi else sorted(set(in_udp or []))
     out_tcp = sorted(set(out_tcp))
     out_udp = sorted(set(out_udp))
     dns_servers = list(dns_servers or [])
     vpn_peers = list(vpn_peers or [])
-    vpn_udp = sorted(set(vpn_udp_ports if vpn_udp_ports is not None else ([51820] if is_mullvad else [])))
+    default_vpn_udp = [443, 51820] if is_hostile_wifi else ([51820] if is_mullvad else [])
+    vpn_udp = sorted(set(vpn_udp_ports if vpn_udp_ports is not None else default_vpn_udp))
     vpn_tcp = sorted(
         set(
             vpn_tcp_ports
@@ -437,6 +474,15 @@ def render_pf_ruleset(
             ]
         )
 
+    if is_hostile_wifi:
+        lines.extend(
+            [
+                "# --- Hostile WLAN: Drop Rogue ICMP Redirects, Router Advertisements & Echo Probes ---",
+                "block drop in log quick on $wan_if inet proto icmp all",
+                "",
+            ]
+        )
+
     if allow_dhcp:
         lines.extend(
             [
@@ -454,7 +500,16 @@ def render_pf_ruleset(
             "block drop quick on $wan_if inet from any to { 224.0.0.0/4, 255.255.255.255/32 }",
         ]
     )
-    if not allow_lan_rfc1918_in and not in_tcp and not in_udp:
+    if is_hostile_wifi:
+        lines.extend(
+            [
+                "# --- Hostile WLAN Total L3 Subnet Isolation (Zero Inbound OR Outbound Hotel LAN Access) ---",
+                "table <shriek_hostile_lan> const { " + ", ".join(HOSTILE_LAN_AND_BOGONS) + " }",
+                "block drop in log quick on $wan_if inet from <shriek_hostile_lan> to any",
+                "block return out log quick on $wan_if inet from any to <shriek_hostile_lan>",
+            ]
+        )
+    elif not allow_lan_rfc1918_in and not in_tcp and not in_udp:
         lines.append("block drop in log quick on $wan_if from <shriek_bogon_mcast> to any")
     lines.append("")
 
@@ -471,7 +526,7 @@ def render_pf_ruleset(
             )
         if vpn_tcp:
             lines.append(
-                f"pass out quick on $wan_if inet proto tcp from ($wan_if) to {peer_target} port {_fmt_pf_set(vpn_tcp)} flags any keep state"
+                f"pass out quick on $wan_if inet proto tcp from ($wan_if) to {peer_target} port {_fmt_pf_set(vpn_tcp)} user root flags any keep state"
             )
         lines.append("")
 
@@ -599,6 +654,53 @@ def render_panic_ruleset() -> str:
     )
 
 
+def render_captive_portal_ruleset(iface: str) -> str:
+    """Short-lived captive-portal login ruleset: DHCP + DNS + HTTP/HTTPS outbound only, zero inbound."""
+    iface = validate_iface(iface)
+    blocked = _fmt_pf_set([c for c in DEFAULT_TUNNEL_AND_MESH_IFACES if c != iface])
+    return "\n".join(
+        [
+            "# ============================================================================",
+            f"# Shriek TIME-BOXED CAPTIVE PORTAL AUTH WINDOW on {iface}",
+            "# Automatically expires and snaps back to hostile-wifi Mullvad kill-switch.",
+            "# ============================================================================",
+            f'wan_if = "{iface}"',
+            "set block-policy drop",
+            "set state-policy if-bound",
+            "set skip on lo0",
+            "scrub in all no-df random-id fragment reassemble",
+            "block drop log all",
+            "block return out log on $wan_if all",
+            "block drop log quick inet6 all",
+            f"block drop log quick on {blocked} all",
+            "block drop in log quick on $wan_if inet proto icmp all",
+            "pass out quick on $wan_if inet proto udp from any port 68 to any port 67 keep state",
+            "pass in quick on $wan_if inet proto udp from any port 67 to any port 68 keep state",
+            "antispoof log quick for $wan_if",
+            "block drop quick on $wan_if inet from any to { 224.0.0.0/4, 255.255.255.255/32 }",
+            "pass out quick on $wan_if inet proto udp from ($wan_if) to any port 53 keep state",
+            "pass out quick on $wan_if inet proto tcp from ($wan_if) to any port { 53, 80, 443, 8080, 8443, 8880, 8843 } flags S/SA keep state",
+            "",
+        ]
+    )
+
+
+def apply_kernel_hardening(*, allow_ipv6: bool = False, allow_awdl: bool = False) -> None:
+    """Enforce anti-MITM IPv4/ICMP/IPv6 sysctls and keep AWDL/LLW interfaces administratively down."""
+    sysctl_bin = shutil.which("sysctl") or "/usr/sbin/sysctl"
+    for oid, val in HOSTILE_NET_SYSCTLS:
+        subprocess.run([sysctl_bin, "-w", f"{oid}={val}"], capture_output=True, check=False)
+    if not allow_ipv6:
+        subprocess.run(
+            [sysctl_bin, "-w", "net.inet6.ip6.accept_rtadv=0"],
+            capture_output=True,
+            check=False,
+        )
+    if not allow_awdl:
+        for mesh_if in ("awdl0", "llw0"):
+            subprocess.run(["/sbin/ifconfig", mesh_if, "down"], capture_output=True, check=False)
+
+
 def syntax_check_pf(ruleset_text: str) -> tuple[bool, str]:
     """Validate `ruleset_text` via `/sbin/pfctl -nf` using a temporary file."""
     pfctl = shutil.which("pfctl") or "/sbin/pfctl"
@@ -660,6 +762,64 @@ def _arm_deadman(seconds: int, fallback_conf: Path) -> int:
     return proc.pid
 
 
+def open_captive_portal_window(seconds: int = 90) -> dict[str, Any]:
+    """Open a self-expiring captive-portal login window (max 300s), then auto-relock + flush states."""
+    _require_root()
+    if not (15 <= seconds <= 300):
+        raise ValueError("Captive portal window must be between 15 and 300 seconds")
+
+    iface = detect_default_route_iface(prefer_wired=True, allow_wifi=True)
+    if not iface:
+        wifi_set = sorted(discover_wifi_ifaces())
+        iface = wifi_set[0] if wifi_set else "en0"
+
+    ruleset = render_captive_portal_ruleset(iface)
+    ok, err = syntax_check_pf(ruleset)
+    if not ok:
+        raise ValueError(f"Captive PF syntax check failed:\n{err}")
+
+    apply_kernel_hardening(allow_ipv6=False, allow_awdl=False)
+    CAPTIVE_CONF_FILE.write_text(ruleset, encoding="utf-8")
+    os.chmod(CAPTIVE_CONF_FILE, 0o600)
+    until_epoch = time.time() + seconds
+    token = f"{until_epoch:.0f}"
+    CAPTIVE_UNTIL_FILE.write_text(f"{token}\n", encoding="utf-8")
+
+    load_proc = subprocess.run(
+        ["/sbin/pfctl", "-f", str(CAPTIVE_CONF_FILE)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if load_proc.returncode != 0:
+        CAPTIVE_UNTIL_FILE.unlink(missing_ok=True)
+        raise RuntimeError(f"pfctl -f captive failed: {load_proc.stderr.strip()}")
+    subprocess.run(["/sbin/pfctl", "-e"], capture_output=True, check=False)
+
+    relock_bin = str(INSTALLED_BIN_PATH if INSTALLED_BIN_PATH.is_file() else Path(__file__).resolve())
+    relock_cmd = (
+        f"sleep {int(seconds)} && "
+        f'if [ -f {CAPTIVE_UNTIL_FILE} ] && [ "$(cat {CAPTIVE_UNTIL_FILE} 2>/dev/null)" = "{token}" ]; then '
+        f"rm -f {CAPTIVE_UNTIL_FILE} {CAPTIVE_CONF_FILE}; "
+        f"/usr/bin/python3 {relock_bin} ensure >/dev/null 2>&1; "
+        f"/sbin/pfctl -F states >/dev/null 2>&1; "
+        f"fi"
+    )
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", relock_cmd],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return {
+        "status": "CAPTIVE_WINDOW_OPEN",
+        "iface": iface,
+        "expires_in_seconds": seconds,
+        "relock_pid": proc.pid,
+    }
+
+
 def apply_ruleset(
     ruleset_text: str,
     policy_meta: dict[str, Any],
@@ -667,9 +827,16 @@ def apply_ruleset(
     flush_states: bool = False,
 ) -> dict[str, Any]:
     _require_root()
+    CAPTIVE_UNTIL_FILE.unlink(missing_ok=True)
+    CAPTIVE_CONF_FILE.unlink(missing_ok=True)
     ok, err = syntax_check_pf(ruleset_text)
     if not ok:
         raise ValueError(f"PF syntax check failed; refusing to load:\n{err}")
+
+    apply_kernel_hardening(
+        allow_ipv6=bool(policy_meta.get("allow_ipv6", False)),
+        allow_awdl=bool(policy_meta.get("allow_awdl", False)),
+    )
 
     # Preserve a clean backup of /etc/pf.conf if none exists yet (prefer valid stock backup if /etc/pf.conf was corrupted)
     if not BACKUP_PF_CONF.exists():
@@ -738,9 +905,30 @@ def ensure_boot_policy() -> dict[str, Any]:
     if not ETC_SHRIEK_PF_STATE.is_file():
         return {"status": "NO_POLICY_FILE"}
 
+    if CAPTIVE_UNTIL_FILE.is_file():
+        try:
+            until_ts = float(CAPTIVE_UNTIL_FILE.read_text(encoding="utf-8").strip())
+            if time.time() < until_ts:
+                return {
+                    "status": "CAPTIVE_WINDOW_ACTIVE",
+                    "remaining_seconds": int(until_ts - time.time()),
+                }
+        except (OSError, ValueError):
+            pass
+        CAPTIVE_UNTIL_FILE.unlink(missing_ok=True)
+        CAPTIVE_CONF_FILE.unlink(missing_ok=True)
+
     meta = json.loads(ETC_SHRIEK_PF_STATE.read_text(encoding="utf-8"))
+    apply_kernel_hardening(
+        allow_ipv6=bool(meta.get("allow_ipv6", False)),
+        allow_awdl=bool(meta.get("allow_awdl", False)),
+    )
     iface_cfg = meta.get("iface_mode", "auto")
     iface = resolve_iface_mode(iface_cfg)
+    if not iface and iface_cfg == "auto" and meta.get("profile") == "hostile-wifi":
+        # Keep hostile-wifi armed on en0 prior to AP association so DHCP works with zero pre-join exposure
+        wifi_devs = sorted(discover_wifi_ifaces())
+        iface = wifi_devs[0] if wifi_devs else "en0"
     if not iface:
         # No active physical route yet (e.g. Ethernet unplugged) -> enforce fail-closed panic drop until link appears
         panic_txt = render_panic_ruleset()
@@ -873,9 +1061,13 @@ def _add_policy_flags(sub: argparse.ArgumentParser) -> None:
     )
     sub.add_argument(
         "--profile",
-        choices=["direct", "mullvad"],
+        choices=["direct", "mullvad", "hostile-wifi"],
         default="direct",
-        help="Firewall profile: 'direct' (WAN egress whitelist) or 'mullvad' (OpenBSD WireGuard kill-switch)",
+        help=(
+            "Firewall profile: 'direct' (WAN egress whitelist), "
+            "'mullvad' (OpenBSD WireGuard kill-switch), or "
+            "'hostile-wifi' (zero-LAN hotel/public WLAN isolation + QUIC/WG-443/51820 Mullvad kill-switch)"
+        ),
     )
     sub.add_argument(
         "--vpn-peers",
@@ -946,6 +1138,10 @@ def _add_policy_flags(sub: argparse.ArgumentParser) -> None:
 
 def _resolve_policy_from_args(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
     iface = resolve_iface_mode(args.iface)
+    if not iface and args.iface == "auto" and args.profile == "hostile-wifi":
+        # Allow arming hostile-wifi BEFORE associating to an untrusted AP (zero pre-join exposure)
+        wifi_devs = sorted(discover_wifi_ifaces())
+        iface = wifi_devs[0] if wifi_devs else "en0"
     if not iface:
         raise RuntimeError(
             f"Could not detect an active physical uplink for --iface={args.iface!r}; "
@@ -1024,6 +1220,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Flush all existing PF state entries immediately upon load",
     )
 
+    p_cap = subs.add_parser(
+        "captive-window",
+        help="Open a temporary self-expiring captive-portal login window (default 90s), then auto-relock",
+    )
+    p_cap.add_argument("--seconds", type=int, default=90, help="Auto-relock timeout in seconds (15..300)")
+
     subs.add_parser("confirm", help="Disarm the 60s deadman rollback timer after verifying connectivity")
     subs.add_parser("ensure", help="Boot/LaunchDaemon idempotent enforcement check")
     subs.add_parser("install-daemon", help="Install root:wheel LaunchDaemon (/Library/LaunchDaemons/org.shriek.pfwall.plist)")
@@ -1074,6 +1276,11 @@ def main(argv: list[str] | None = None) -> int:
                     "verify connectivity then run: sudo python3 -m defsec.macos.pfwall confirm",
                     file=sys.stderr,
                 )
+            return 0
+
+        if args.cmd == "captive-window":
+            res = open_captive_portal_window(seconds=args.seconds)
+            print(json.dumps(res, indent=2, sort_keys=True))
             return 0
 
         if args.cmd == "confirm":
