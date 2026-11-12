@@ -1,7 +1,11 @@
 """Unit tests for macOS M3 Tahoe PF default-deny firewall and XPC service catalog (`defsec/macos/`)."""
 from __future__ import annotations
 
+import datetime as dt
+import os
+import tempfile
 import unittest
+from pathlib import Path
 
 from defsec.macos.pfwall import (
     parse_ip_list,
@@ -11,8 +15,10 @@ from defsec.macos.pfwall import (
     syntax_check_pf,
 )
 from defsec.macos.xpc_triage import (
+    audit_proton_library,
     load_catalog,
     parse_launchctl_disabled,
+    quarantine_proton_library,
     validate_catalog,
 )
 
@@ -126,6 +132,38 @@ class TestMacOSXPCServiceCatalog(unittest.TestCase):
                 "com.apple.Siri.agent": True,
             },
         )
+
+    def test_proton_library_audit_and_sealed_quarantine(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            quar_dir = Path(tmp) / "quarantine"
+            vpn_grp = fake_home / "Library/Group Containers/J6S6Q257EK.group.ch.protonvpn.mac"
+            mail_sup = fake_home / "Library/Application Support/Proton Mail"
+            vpn_grp.mkdir(parents=True)
+            mail_sup.mkdir(parents=True)
+
+            vpn_plist = vpn_grp / "wg-profile.plist"
+            vpn_plist.write_text("<plist/>", encoding="utf-8")
+            injected_js = mail_sup / "preload_hook.js"
+            injected_js.write_text("console.log('hook');", encoding="utf-8")
+
+            oct22_ts = dt.datetime(2026, 10, 22, 12, 0, tzinfo=dt.timezone.utc).timestamp()
+            os.utime(injected_js, (oct22_ts, oct22_ts))
+
+            report = audit_proton_library(apps=["vpn", "mail"], home_override=fake_home)
+            self.assertEqual(len(report["apps"]["vpn"]["present_paths"]), 1)
+            mail_entry = report["apps"]["mail"]["present_paths"][0]
+            self.assertEqual(len(mail_entry["incident_window_hits"]), 1)
+            self.assertEqual(mail_entry["incident_window_hits"][0]["window"], "oct22_window")
+            self.assertEqual(len(mail_entry["code_and_config_files"]), 1)
+
+            qres = quarantine_proton_library(
+                apps=["vpn"], quarantine_dir=quar_dir, home_override=fake_home
+            )
+            self.assertEqual(qres["status"], "PROTON_LIBRARY_QUARANTINED")
+            self.assertFalse(vpn_grp.exists())
+            self.assertTrue(mail_sup.exists())
+            self.assertGreaterEqual(qres["sealed_file_count"], 1)
 
 
 if __name__ == "__main__":

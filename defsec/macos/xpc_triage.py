@@ -20,6 +20,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import pwd
 import re
 import shutil
 import subprocess
@@ -83,6 +84,13 @@ def resolve_target_uid(explicit_uid: int | None = None) -> int:
         pass
     uid = os.getuid() if hasattr(os, "getuid") else 501
     return uid if uid > 0 else 501
+
+
+def resolve_target_home(target_uid: int) -> Path:
+    try:
+        return Path(pwd.getpwuid(target_uid).pw_dir)
+    except KeyError:
+        return Path.home()
 
 
 def _run(cmd: list[str], timeout: float = 8.0) -> tuple[int, str, str]:
@@ -160,9 +168,25 @@ def audit_host(uid: int | None = None) -> dict[str, Any]:
             pf_conf_note = str(exc)
 
     contam = catalog["contamination_and_orphans"]
+    target_home = resolve_target_home(target_uid)
     present_contam_files = [
         p for p in contam["files_to_quarantine_and_remove"] if Path(p).exists()
     ]
+    present_user_agents: list[dict[str, str]] = []
+    for uaspec in contam.get("user_launch_agents", []):
+        ua_path = target_home / uaspec["rel_plist"]
+        try:
+            if ua_path.exists():
+                present_user_agents.append(
+                    {
+                        "label": uaspec["label"],
+                        "rel_plist": uaspec["rel_plist"],
+                        "reason": uaspec["reason"],
+                    }
+                )
+        except OSError:
+            continue
+
     dangling_symlinks = [
         p
         for p in contam["orphaned_paths_and_symlinks"]
@@ -217,6 +241,7 @@ def audit_host(uid: int | None = None) -> dict[str, Any]:
         },
         "contamination_findings": {
             "legacy_hermes_and_pf_files_present": present_contam_files,
+            "user_launch_agents_present": present_user_agents,
             "orphaned_network_extensions_active": orphan_ext_hits,
             "dangling_usr_local_bin_symlinks": dangling_symlinks,
             "orphaned_support_dirs": present_orphan_dirs,
@@ -325,6 +350,20 @@ def apply_live_pass(
             shutil.copy2(p, quar_dir / safe_name, follow_symlinks=False)
             p.unlink(missing_ok=True)
             quarantined_files.append(raw_p)
+
+    target_home = resolve_target_home(target_uid)
+    for uaspec in contam.get("user_launch_agents", []):
+        lbl = uaspec["label"]
+        ua_p = target_home / uaspec["rel_plist"]
+        _run(["/bin/launchctl", "bootout", f"gui/{target_uid}/{lbl}"])
+        _run(["/bin/launchctl", "disable", f"gui/{target_uid}/{lbl}"])
+        _run(["/bin/launchctl", "disable", f"user/{target_uid}/{lbl}"])
+        if ua_p.is_file() or ua_p.is_symlink():
+            safe_name = "USER__" + uaspec["rel_plist"].replace("/", "__")
+            shutil.copy2(ua_p, quar_dir / safe_name, follow_symlinks=False)
+            ua_p.unlink(missing_ok=True)
+            quarantined_files.append(uaspec["rel_plist"])
+            unloaded_daemons.append(lbl)
 
     # Restore clean stock /etc/pf.conf if current /etc/pf.conf has invalid syntax
     etc_pf = Path("/etc/pf.conf")
@@ -494,6 +533,226 @@ def rollback_from_backup(backup_dir: Path) -> dict[str, Any]:
     }
 
 
+INCIDENT_WINDOWS = (
+    ("oct22_window", "2026-10-21", "2026-10-24"),
+    ("oct30_window", "2026-10-29", "2026-11-01"),
+    ("nov08_window", "2026-11-08", "2026-11-10"),
+)
+
+SUSPICIOUS_CODE_EXTS = (
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".sh",
+    ".py",
+    ".dylib",
+    ".so",
+    ".node",
+    ".asar",
+)
+
+
+def _sha256_short(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _resolve_proton_paths(home: Path, spec: dict[str, Any]) -> list[tuple[str, Path]]:
+    resolved: list[tuple[str, Path]] = []
+    for rel in spec.get("rel_paths", []):
+        resolved.append((f"~/{rel}", home / rel))
+    for pattern in spec.get("glob_rel_paths", []):
+        for match in sorted(home.glob(pattern)):
+            try:
+                rel_m = match.relative_to(home).as_posix()
+                resolved.append((f"~/{rel_m}", match))
+            except ValueError:
+                continue
+    return resolved
+
+
+def audit_proton_library(
+    uid: int | None = None,
+    apps: list[str] | None = None,
+    home_override: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only targeted forensic inspection of Proton user-library state (`vpn`, `mail`, `pass`, `drive`)."""
+    catalog = load_catalog()
+    proton_map = catalog.get("proton_user_library_map", {})
+    target_uid = resolve_target_uid(uid)
+    home = home_override if home_override is not None else resolve_target_home(target_uid)
+
+    selected = apps or list(proton_map.keys())
+    unknown = [a for a in selected if a not in proton_map]
+    if unknown:
+        raise ValueError(f"Unknown Proton app selector(s): {unknown}; valid: {sorted(proton_map.keys())}")
+
+    report_apps: dict[str, Any] = {}
+    for app_key in selected:
+        spec = proton_map[app_key]
+        existing_entries: list[dict[str, Any]] = []
+        missing_entries: list[str] = []
+
+        for display_rel, full_path in _resolve_proton_paths(home, spec):
+            if not full_path.exists() and not full_path.is_symlink():
+                missing_entries.append(display_rel)
+                continue
+
+            file_count = 0
+            total_bytes = 0
+            latest_mtime = 0.0
+            window_hits: list[dict[str, str]] = []
+            code_or_config_artifacts: list[dict[str, Any]] = []
+
+            candidates: list[Path] = [full_path] if full_path.is_file() or full_path.is_symlink() else []
+            if full_path.is_dir() and not full_path.is_symlink():
+                for root, _, files in os.walk(full_path, followlinks=False):
+                    for fn in files:
+                        candidates.append(Path(root) / fn)
+
+            for fp in candidates:
+                try:
+                    st = fp.lstat()
+                except OSError:
+                    continue
+                file_count += 1
+                total_bytes += st.st_size
+                if st.st_mtime > latest_mtime:
+                    latest_mtime = st.st_mtime
+
+                mtime_dt = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc)
+                date_str = mtime_dt.strftime("%Y-%m-%d")
+                mtime_iso = mtime_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                try:
+                    rel_fp = "~/" + fp.relative_to(home).as_posix()
+                except ValueError:
+                    rel_fp = fp.name
+
+                for win_name, start_d, end_d in INCIDENT_WINDOWS:
+                    if start_d <= date_str <= end_d and len(window_hits) < 40:
+                        window_hits.append(
+                            {"window": win_name, "mtime_utc": mtime_iso, "path": rel_fp}
+                        )
+
+                low_name = fp.name.lower()
+                is_cache_sw = "/Cache/" in rel_fp or "/Code Cache/" in rel_fp or "/GPUCache/" in rel_fp
+                if not is_cache_sw and (
+                    low_name.endswith(SUSPICIOUS_CODE_EXTS)
+                    or low_name in ("config.json", "preferences", "settings.json")
+                ):
+                    if len(code_or_config_artifacts) < 40 and fp.is_file() and not fp.is_symlink():
+                        try:
+                            digest = _sha256_short(fp)
+                        except OSError:
+                            digest = "unreadable"
+                        code_or_config_artifacts.append(
+                            {
+                                "path": rel_fp,
+                                "size": st.st_size,
+                                "mtime_utc": mtime_iso,
+                                "sha256": digest,
+                            }
+                        )
+
+            latest_iso = (
+                dt.datetime.fromtimestamp(latest_mtime, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                if latest_mtime > 0
+                else None
+            )
+            existing_entries.append(
+                {
+                    "path": display_rel,
+                    "file_count": file_count,
+                    "total_bytes": total_bytes,
+                    "latest_mtime_utc": latest_iso,
+                    "incident_window_hits": window_hits,
+                    "code_and_config_files": code_or_config_artifacts,
+                }
+            )
+
+        report_apps[app_key] = {
+            "bundle_id": spec["bundle_id"],
+            "team_id": spec["team_id"],
+            "note": spec["note"],
+            "present_paths": existing_entries,
+            "absent_paths_count": len(missing_entries),
+        }
+
+    return {
+        "schema": "shriek.defsec.macos.proton-library-audit.v1",
+        "audited_utc": utc_now_iso(),
+        "target_uid": target_uid,
+        "apps": report_apps,
+    }
+
+
+def quarantine_proton_library(
+    apps: list[str],
+    quarantine_dir: Path,
+    uid: int | None = None,
+    home_override: Path | None = None,
+) -> dict[str, Any]:
+    """Copy selected Proton user-library artifacts to `quarantine_dir` with a SHA-256 seal before removing live copies."""
+    catalog = load_catalog()
+    proton_map = catalog.get("proton_user_library_map", {})
+    target_uid = resolve_target_uid(uid)
+    home = home_override if home_override is not None else resolve_target_home(target_uid)
+
+    if "all" in apps:
+        selected = list(proton_map.keys())
+    else:
+        selected = apps
+    unknown = [a for a in selected if a not in proton_map]
+    if unknown:
+        raise ValueError(f"Unknown Proton app selector(s): {unknown}; valid: {sorted(proton_map.keys())} or 'all'")
+
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest_root = quarantine_dir / f"proton_library_{ts}"
+    dest_root.mkdir(parents=True, exist_ok=True)
+
+    if "drive" in selected and home_override is None:
+        protected = set(catalog["never_disable"]["labels"])
+        for lbl in catalog["third_party_gui_labels"]["optional_proton_drive"]:
+            _disable_label(f"gui/{target_uid}", lbl, protected)
+            _disable_label(f"user/{target_uid}", lbl, protected)
+
+    moved_paths: list[str] = []
+    for app_key in selected:
+        spec = proton_map[app_key]
+        app_dest = dest_root / app_key
+        for display_rel, full_path in _resolve_proton_paths(home, spec):
+            if not full_path.exists() and not full_path.is_symlink():
+                continue
+            safe_leaf = display_rel.lstrip("~/").replace("/", "__")
+            target_copy = app_dest / safe_leaf
+            app_dest.mkdir(parents=True, exist_ok=True)
+            if full_path.is_symlink() or full_path.is_file():
+                shutil.copy2(full_path, target_copy, follow_symlinks=False)
+                full_path.unlink(missing_ok=True)
+            elif full_path.is_dir():
+                shutil.copytree(full_path, target_copy, symlinks=True)
+                shutil.rmtree(full_path)
+            moved_paths.append(display_rel)
+
+    manifest = seal_tree(dest_root, label=f"quarantined-proton-library-{'-'.join(selected)}")
+    seal_sidecar = write_json_with_sidecar(dest_root / "proton-quarantine-seal.json", manifest)
+    return {
+        "status": "PROTON_LIBRARY_QUARANTINED",
+        "apps": selected,
+        "quarantine_dir": str(dest_root),
+        "quarantined_paths": moved_paths,
+        "sealed_file_count": manifest["file_count"],
+        "manifest_sha256": manifest["manifest_sha256"],
+        "seal_sidecar": seal_sidecar,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Shriek macOS 26 Tahoe XPC service triage, ProtonVPN/SystemExtension purger & rollback tool."
@@ -528,11 +787,37 @@ def main(argv: list[str] | None = None) -> int:
     p_rb = subs.add_parser("rollback", help="Restore launchd disabled*.plist & /etc/pf.conf from backup")
     p_rb.add_argument("--backup-dir", required=True, type=Path, help="Path to backup directory created by apply-live/backup")
 
+    p_pa = subs.add_parser(
+        "proton-audit",
+        help="Read-only forensic inspection of Proton user-library artifacts (vpn, mail, pass, drive)",
+    )
+    p_pa.add_argument("--apps", default="vpn,mail,pass,drive", help="Comma-separated apps: vpn,mail,pass,drive")
+    p_pa.add_argument("--uid", type=int, default=None, help="Target user UID")
+
+    p_pq = subs.add_parser(
+        "proton-quarantine",
+        help="SHA-256-seal and remove selected Proton user-library state (default: vpn only)",
+    )
+    p_pq.add_argument("--apps", default="vpn", help="Comma-separated apps: vpn,mail,pass,drive or all")
+    p_pq.add_argument("--quarantine-dir", required=True, type=Path, help="Destination directory for sealed quarantine copy")
+    p_pq.add_argument("--uid", type=int, default=None, help="Target user UID")
+
     args = ap.parse_args(argv)
 
     try:
         if args.cmd == "audit":
             print(json.dumps(audit_host(uid=args.uid), indent=2, sort_keys=True))
+            return 0
+
+        if args.cmd == "proton-audit":
+            app_list = [x.strip().lower() for x in args.apps.split(",") if x.strip()]
+            print(json.dumps(audit_proton_library(uid=args.uid, apps=app_list), indent=2, sort_keys=True))
+            return 0
+
+        if args.cmd == "proton-quarantine":
+            app_list = [x.strip().lower() for x in args.apps.split(",") if x.strip()]
+            res = quarantine_proton_library(apps=app_list, quarantine_dir=args.quarantine_dir, uid=args.uid)
+            print(json.dumps(res, indent=2, sort_keys=True))
             return 0
 
         if args.cmd == "backup":

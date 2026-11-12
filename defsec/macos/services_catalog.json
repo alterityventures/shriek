@@ -146,6 +146,13 @@
         "reason": "Legacy root LaunchDaemon refreshing external model-lane PF tables every 900s"
       }
     ],
+    "user_launch_agents": [
+      {
+        "label": "ai.hermes.gateway",
+        "rel_plist": "Library/LaunchAgents/ai.hermes.gateway.plist",
+        "reason": "User LaunchAgent invoking osascript JXA to supervise .hermes gateway with CuaDriver GUI automation and agent-browser in PATH"
+      }
+    ],
     "files_to_quarantine_and_remove": [
       "/Library/LaunchDaemons/com.estate.pfwall.plist",
       "/Library/LaunchDaemons/com.estate.zai-refresh.plist",
@@ -198,12 +205,80 @@
       "com.microsoft.OneDriveLauncher",
       "com.spotify.client.startuphelper",
       "com.cu4uc.MountyHelper",
-      "com.docker.helper"
+      "com.docker.helper",
+      "com.google.GoogleUpdater.wake",
+      "com.google.keystone.agent",
+      "com.google.keystone.xpcservice"
     ],
     "optional_proton_drive": [
       "ch.protonmail.drive.launcher.ProtonDriveMacLauncher",
       "ch.protonmail.drive.agent"
     ]
+  },
+  "proton_user_library_map": {
+    "vpn": {
+      "bundle_id": "ch.protonvpn.mac",
+      "team_id": "J6S6Q257EK",
+      "note": "ProtonVPN.app was removed from /Applications, but WireGuard + Transparent-Proxy SystemExtensions and Group Container remain registered in com.apple.networkextension.plist",
+      "rel_paths": [
+        "Library/Application Support/ch.protonvpn.mac",
+        "Library/Group Containers/J6S6Q257EK.group.ch.protonvpn.mac",
+        "Library/Containers/ch.protonvpn.mac",
+        "Library/Containers/ch.protonvpn.mac.WireGuard-Extension",
+        "Library/Containers/ch.protonvpn.mac.Transparent-Proxy",
+        "Library/Preferences/ch.protonvpn.mac.plist",
+        "Library/Caches/ch.protonvpn.mac",
+        "Library/HTTPStorages/ch.protonvpn.mac",
+        "Library/Logs/ProtonVPN"
+      ]
+    },
+    "mail": {
+      "bundle_id": "ch.protonmail.desktop",
+      "team_id": "2SB5Z68H26",
+      "note": "Electron app (reinstalled Nov 2; Uninstaller dated Oct 22). Mutable Chromium profile, LevelDB, IndexedDB, Service Worker, and config.json live in Application Support",
+      "rel_paths": [
+        "Library/Application Support/Proton Mail",
+        "Library/Preferences/ch.protonmail.desktop.plist",
+        "Library/Caches/ch.protonmail.desktop",
+        "Library/Caches/ch.protonmail.desktop.ShipIt",
+        "Library/HTTPStorages/ch.protonmail.desktop",
+        "Library/Logs/Proton Mail",
+        "Library/Saved Application State/ch.protonmail.desktop.savedState"
+      ]
+    },
+    "pass": {
+      "bundle_id": "me.proton.pass.electron",
+      "team_id": "2SB5Z68H26",
+      "note": "Electron app (installed Oct 22 09:09). Mutable Chromium profile, encrypted vault IndexedDB/LevelDB cache, cookies, and session state live in Application Support",
+      "rel_paths": [
+        "Library/Application Support/Proton Pass",
+        "Library/Preferences/me.proton.pass.electron.plist",
+        "Library/Caches/me.proton.pass.electron",
+        "Library/Caches/me.proton.pass.electron.ShipIt",
+        "Library/HTTPStorages/me.proton.pass.electron",
+        "Library/Logs/Proton Pass",
+        "Library/Saved Application State/me.proton.pass.electron.savedState"
+      ]
+    },
+    "drive": {
+      "bundle_id": "ch.protonmail.drive",
+      "team_id": "2SB5Z68H26",
+      "note": "Native FileProvider sync client; ProtonDriveMacLauncher and ch.protonmail.drive.agent are enabled in gui/501",
+      "rel_paths": [
+        "Library/Application Support/Proton Drive",
+        "Library/Application Support/ch.protonmail.drive",
+        "Library/Application Support/FileProvider/ch.protonmail.drive.fileprovider",
+        "Library/Group Containers/2SB5Z68H26.group.ch.protonmail.drive",
+        "Library/Containers/ch.protonmail.drive",
+        "Library/Containers/ch.protonmail.drive.fileprovider",
+        "Library/Preferences/ch.protonmail.drive.plist",
+        "Library/Caches/ch.protonmail.drive",
+        "Library/Logs/Proton Drive"
+      ],
+      "glob_rel_paths": [
+        "Library/CloudStorage/ProtonDrive-*"
+      ]
+    }
   },
   "apple_groups": {
     "legacy_net_servers": {
