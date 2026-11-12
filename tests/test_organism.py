@@ -14,6 +14,7 @@ from organism import (
     FrameKind,
     GermlineLedger,
     LabyrinthEngine,
+    LorenzMaelstrom,
     MeshFrame,
     OrganCapability,
     OrganismConfig,
@@ -192,6 +193,36 @@ class TestLabyrinthAndDyePacks(unittest.TestCase):
         # Forged UUIDv8 with altered nibble must return None
         bad_char = "0" if stamp.uuid_str[-1] != "0" else "1"
         self.assertIsNone(lab.verify_dye_uuid(stamp.uuid_str[:-1] + bad_char))
+
+    def test_lorenz_maelstrom_comoving_stillness_and_backward_rewind(self) -> None:
+        true_flow = LorenzMaelstrom(master_key=b"instigator-secret-three-keys-001", super_epoch=7)
+        wrong_flow = LorenzMaelstrom(master_key=b"instigator-secret-three-keys-002", super_epoch=7)
+
+        # 1. Continuous strange-attractor trajectory looks like a maelstrom outside, dead still (0,0,0) in co-moving frame
+        traj = true_flow.trajectory(steps=200)
+        xyz = [(s[0], s[1], s[2]) for s in traj]
+        still = true_flow.comoving_residual(xyz)
+        self.assertTrue(all(r == (0, 0, 0) for r in still))
+
+        # Wrong constants -> massive divergence in co-moving residual
+        wrong_res = wrong_flow.comoving_residual(xyz)
+        max_div = max(abs(r[0]) + abs(r[1]) + abs(r[2]) for r in wrong_res)
+        self.assertGreater(max_div, 1 << 32)
+
+        # 2. Exact reversible Lorenz-torus: evolve 500 turns into maelstrom, rewind bit-exact to initial conditions!
+        initial_ic = (0xCAFEBABE12345678, 0x0DDC0FFEE0DDF00D, 0x3141592653589793)
+        spun = true_flow.evolve_reversible(initial_ic, steps=500)
+        self.assertNotEqual(spun, initial_ic)
+        recovered_ic = true_flow.rewind_to_initial(spun, steps=500)
+        self.assertEqual(recovered_ic, initial_ic)
+
+        # Rewinding with wrong (sigma, rho, beta) — even by 1 LSB on sigma — avalanches into total noise (~50% bits flipped)
+        from dataclasses import replace
+        lsb_wrong = LorenzMaelstrom(master_key=b"instigator-secret-three-keys-001", super_epoch=7)
+        lsb_wrong.constants = replace(true_flow.constants, sigma_fp=true_flow.constants.sigma_fp ^ 1)
+        bad_ic = lsb_wrong.rewind_to_initial(spun, steps=500)
+        flipped_bits = sum((a ^ b).bit_count() for a, b in zip(initial_ic, bad_ic))
+        self.assertGreater(flipped_bits, 60)  # ~96 expected out of 192 bits
 
 
 class TestExosomeAndThymusGate(unittest.TestCase):

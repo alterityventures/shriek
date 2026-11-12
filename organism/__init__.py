@@ -7,7 +7,7 @@ from .config import OrganismConfig
 from .endocrine import EndocrineState, EndocrineSystem, TissueSetpoints
 from .exosome import Exosome, ThymusGate
 from .germline import CausalEvent, GermlineLedger, ProvenanceError, TamperError
-from .labyrinth import DyeStamp, LabyrinthEngine, WallSlice
+from .labyrinth import DyeStamp, LabyrinthEngine, LorenzConstants, LorenzMaelstrom, WallSlice
 from .mesh import DomainKind, FrameKind, MeshFrame
 from .spore import KinshipEdge, OrganCapability, SporeSwarm, SporeTicket
 
@@ -22,6 +22,8 @@ __all__ = [
     "GermlineLedger",
     "KinshipEdge",
     "LabyrinthEngine",
+    "LorenzConstants",
+    "LorenzMaelstrom",
     "MeshFrame",
     "OrganCapability",
     "OrganismConfig",
