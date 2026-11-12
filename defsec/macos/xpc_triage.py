@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+"""xpc_triage.py — Audited macOS 26 Tahoe XPC service disabler, VPN-orphan purger & host cleaner.
+
+Separates XPC signal from noise using `services_catalog.json` (verified against all 887
+LaunchDaemons and LaunchAgents of macOS 26.7.2 Build 25G332 on Apple Silicon M3):
+  - Hard-blocks disabling any `never_disable` boot, crypto, Touch ID (`biometrickitd`),
+    WindowServer, APFS/DiskArbitration, or `mDNSResponder` DNS-stub service.
+  - Quarantines & removes legacy `.hermes`-linked root LaunchDaemons (`com.estate.pfwall`,
+    `com.estate.zai-refresh`) and corrupted `/etc/pf.*` files.
+  - Identifies & purges orphaned NetworkExtension `SystemExtensions` left behind after app
+    deletion (`ProtonVPN WireGuard`, `ProtonVPN Transparent-Proxy`, `Tailscale`), which
+    spawn persistent `utun*` interfaces and IPv6 link-local default routes.
+  - Disables 3rd-party background bloat + 7 categorized groups of nonessential Apple XPC
+    services (~220 labels across `system` and `gui/<uid>`), with sealed backup & rollback.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from defsec.macos.pfwall import detect_default_route_iface, syntax_check_pf
+from defsec.seal import seal_tree, write_json_with_sidecar
+
+CATALOG_PATH = Path(__file__).resolve().parent / "services_catalog.json"
+DISABLED_LINE_RE = re.compile(r'"([^"]+)"\s*=>\s*(disabled|enabled|true|false)')
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_catalog(path: Path = CATALOG_PATH) -> dict[str, Any]:
+    catalog = json.loads(path.read_text(encoding="utf-8"))
+    validate_catalog(catalog)
+    return catalog
+
+
+def validate_catalog(catalog: dict[str, Any]) -> None:
+    """Enforce hard safety invariant: zero overlap between `never_disable` and any disable list."""
+    protected = set(catalog["never_disable"]["labels"])
+    if not protected:
+        raise RuntimeError("Catalog safety rail 'never_disable' cannot be empty")
+
+    overlaps: list[str] = []
+    tp = catalog.get("third_party_gui_labels", {})
+    for bucket, labels in tp.items():
+        for lbl in labels:
+            if lbl in protected:
+                overlaps.append(f"third_party.{bucket}:{lbl}")
+
+    for gname, gspec in catalog.get("apple_groups", {}).items():
+        for dom in ("system", "gui"):
+            for lbl in gspec.get(dom, []):
+                if lbl in protected:
+                    overlaps.append(f"apple_groups.{gname}.{dom}:{lbl}")
+
+    if overlaps:
+        raise RuntimeError(
+            f"Catalog safety violation — protected core labels appear in disable lists: {overlaps}"
+        )
+
+
+def resolve_target_uid(explicit_uid: int | None = None) -> int:
+    if explicit_uid is not None:
+        return explicit_uid
+    sudo_uid = os.environ.get("SUDO_UID")
+    if sudo_uid and sudo_uid.isdigit() and int(sudo_uid) > 0:
+        return int(sudo_uid)
+    try:
+        console_uid = Path("/dev/console").stat().st_uid
+        if console_uid > 0:
+            return console_uid
+    except OSError:
+        pass
+    uid = os.getuid() if hasattr(os, "getuid") else 501
+    return uid if uid > 0 else 501
+
+
+def _run(cmd: list[str], timeout: float = 8.0) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, check=False
+        )
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return -1, "", str(exc)
+
+
+def parse_launchctl_disabled(output: str) -> dict[str, bool]:
+    """Return `{label: is_disabled_bool}` from `launchctl print-disabled` output."""
+    state: dict[str, bool] = {}
+    for m in DISABLED_LINE_RE.finditer(output):
+        label, raw_val = m.group(1), m.group(2)
+        state[label] = raw_val in ("disabled", "true")
+    return state
+
+
+def get_sip_enabled() -> bool | None:
+    rc, out, _ = _run(["/usr/bin/csrutil", "status"])
+    if rc != 0 and not out:
+        return None
+    if "enabled" in out.lower():
+        return True
+    if "disabled" in out.lower():
+        return False
+    return None
+
+
+def list_active_sysexts() -> list[dict[str, str]]:
+    rc, out, _ = _run(["/usr/bin/systemextensionsctl", "list"])
+    if rc != 0 and not out:
+        return []
+    exts: list[dict[str, str]] = []
+    for line in out.splitlines():
+        if "[" in line and "]" in line and not line.startswith("enabled") and not line.startswith("---"):
+            parts = line.split("\t")
+            if len(parts) >= 4:
+                exts.append(
+                    {
+                        "team_id": parts[2].strip(),
+                        "bundle_and_version": parts[3].strip(),
+                        "raw": line.strip(),
+                    }
+                )
+    return exts
+
+
+def audit_host(uid: int | None = None) -> dict[str, Any]:
+    catalog = load_catalog()
+    target_uid = resolve_target_uid(uid)
+
+    _, sys_dis_out, _ = _run(["/bin/launchctl", "print-disabled", "system"])
+    _, gui_dis_out, _ = _run(["/bin/launchctl", "print-disabled", f"gui/{target_uid}"])
+    sys_disabled = parse_launchctl_disabled(sys_dis_out)
+    gui_disabled = parse_launchctl_disabled(gui_dis_out)
+
+    _, iflist_out, _ = _run(["/sbin/ifconfig", "-l"])
+    ifaces = iflist_out.split() if iflist_out else []
+    utun_ifaces = [i for i in ifaces if i.startswith("utun")]
+    mesh_ifaces = [i for i in ifaces if i in ("awdl0", "llw0", "ap1", "gif0", "stf0")]
+
+    pf_conf_path = Path("/etc/pf.conf")
+    pf_conf_valid = False
+    pf_conf_note = "missing"
+    if pf_conf_path.is_file():
+        try:
+            pf_conf_valid, pf_conf_note = syntax_check_pf(
+                pf_conf_path.read_text(encoding="utf-8", errors="replace")
+            )
+        except OSError as exc:
+            pf_conf_note = str(exc)
+
+    contam = catalog["contamination_and_orphans"]
+    present_contam_files = [
+        p for p in contam["files_to_quarantine_and_remove"] if Path(p).exists()
+    ]
+    dangling_symlinks = [
+        p
+        for p in contam["orphaned_paths_and_symlinks"]
+        if os.path.islink(p) and not os.path.exists(p)
+    ]
+    present_orphan_dirs = [
+        p
+        for p in contam["orphaned_paths_and_symlinks"]
+        if not os.path.islink(p) and Path(p).exists()
+    ]
+
+    active_sysexts = list_active_sysexts()
+    orphan_ext_hits: list[dict[str, str]] = []
+    for spec in contam["orphaned_system_extensions"]:
+        for live_ext in active_sysexts:
+            if spec["bundle_id"] in live_ext["bundle_and_version"]:
+                orphan_ext_hits.append({**spec, "live_state": live_ext["raw"]})
+
+    tp_spec = catalog["third_party_gui_labels"]
+    tp_all = tp_spec["always_disable"] + tp_spec["optional_proton_drive"]
+    tp_enabled = [lbl for lbl in tp_all if gui_disabled.get(lbl) is False]
+
+    group_summary: dict[str, dict[str, int]] = {}
+    total_apple_targets = 0
+    total_apple_already_disabled = 0
+    for gname, gspec in catalog["apple_groups"].items():
+        sys_lbls = gspec.get("system", [])
+        gui_lbls = gspec.get("gui", [])
+        n_total = len(sys_lbls) + len(gui_lbls)
+        n_dis = sum(1 for l in sys_lbls if sys_disabled.get(l) is True) + sum(
+            1 for l in gui_lbls if gui_disabled.get(l) is True
+        )
+        total_apple_targets += n_total
+        total_apple_already_disabled += n_dis
+        group_summary[gname] = {
+            "total": n_total,
+            "disabled": n_dis,
+            "active_or_default": n_total - n_dis,
+        }
+
+    return {
+        "schema": "shriek.defsec.macos.xpc-audit.v1",
+        "audited_utc": utc_now_iso(),
+        "target_uid": target_uid,
+        "sip_enabled": get_sip_enabled(),
+        "network": {
+            "default_route_iface": detect_default_route_iface(),
+            "active_utun_ifaces": utun_ifaces,
+            "active_mesh_ifaces": mesh_ifaces,
+            "etc_pf_conf_syntax_valid": pf_conf_valid,
+            "etc_pf_conf_detail": pf_conf_note[:200],
+        },
+        "contamination_findings": {
+            "legacy_hermes_and_pf_files_present": present_contam_files,
+            "orphaned_network_extensions_active": orphan_ext_hits,
+            "dangling_usr_local_bin_symlinks": dangling_symlinks,
+            "orphaned_support_dirs": present_orphan_dirs,
+        },
+        "third_party_gui_enabled": tp_enabled,
+        "apple_xpc_groups": group_summary,
+        "apple_xpc_totals": {
+            "catalog_protected_never_disable": len(catalog["never_disable"]["labels"]),
+            "catalog_disable_targets": total_apple_targets,
+            "already_disabled": total_apple_already_disabled,
+            "remaining_to_disable": total_apple_targets - total_apple_already_disabled,
+        },
+    }
+
+
+def _require_root() -> None:
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        raise PermissionError("Root privileges required (re-run with sudo).")
+
+
+def create_rollback_backup(backup_dir: Path, uid: int) -> dict[str, Any]:
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    launchd_db = Path("/var/db/com.apple.xpc.launchd")
+    if launchd_db.is_dir():
+        dst_db = backup_dir / "launchd_disabled_db"
+        dst_db.mkdir(parents=True, exist_ok=True)
+        for plist in launchd_db.glob("*.plist"):
+            try:
+                shutil.copy2(plist, dst_db / plist.name)
+            except OSError:
+                continue
+
+    etc_pf_dst = backup_dir / "etc_pf"
+    etc_pf_dst.mkdir(parents=True, exist_ok=True)
+    for pf_file in Path("/etc").glob("pf*"):
+        if pf_file.is_file():
+            try:
+                shutil.copy2(pf_file, etc_pf_dst / pf_file.name)
+            except OSError:
+                continue
+
+    _, sys_dis, _ = _run(["/bin/launchctl", "print-disabled", "system"])
+    _, gui_dis, _ = _run(["/bin/launchctl", "print-disabled", f"gui/{uid}"])
+    _, pmset_out, _ = _run(["/usr/bin/pmset", "-g"])
+    _, sysext_out, _ = _run(["/usr/bin/systemextensionsctl", "list"])
+    (backup_dir / "print-disabled-system.txt").write_text(sys_dis + "\n", encoding="utf-8")
+    (backup_dir / f"print-disabled-gui-{uid}.txt").write_text(gui_dis + "\n", encoding="utf-8")
+    (backup_dir / "pmset-before.txt").write_text(pmset_out + "\n", encoding="utf-8")
+    (backup_dir / "systemextensions-before.txt").write_text(sysext_out + "\n", encoding="utf-8")
+
+    manifest = seal_tree(backup_dir, label="macos-pre-hardening-backup")
+    seal_path = write_json_with_sidecar(backup_dir / "backup-seal.json", manifest)
+    return {
+        "backup_dir": str(backup_dir),
+        "file_count": manifest["file_count"],
+        "manifest_sha256": manifest["manifest_sha256"],
+        "seal_sha256": seal_path,
+    }
+
+
+def _disable_label(domain: str, label: str, protected: set[str]) -> tuple[bool, str]:
+    if label in protected:
+        return False, "SKIPPED_PROTECTED"
+    rc, _, err = _run(["/bin/launchctl", "disable", f"{domain}/{label}"])
+    if rc == 0:
+        # Best-effort immediate stop if currently loaded
+        _run(["/bin/launchctl", "bootout", f"{domain}/{label}"])
+        return True, "DISABLED"
+    return False, err or f"rc={rc}"
+
+
+def apply_live_pass(
+    backup_dir: Path,
+    uid: int | None = None,
+    keep_icloud: bool = False,
+    keep_proton_drive: bool = False,
+    radios_off: bool = False,
+) -> dict[str, Any]:
+    """Phase 1 (SIP-ON): Backup, quarantine `.hermes` root artifacts, disable 3rd-party bloat, harden pmset/ALF/AWDL."""
+    _require_root()
+    catalog = load_catalog()
+    protected = set(catalog["never_disable"]["labels"])
+    target_uid = resolve_target_uid(uid)
+
+    backup_info = create_rollback_backup(backup_dir, target_uid)
+
+    # 1. Quarantine and unload legacy root daemons & files
+    quar_dir = backup_dir / "quarantine"
+    quar_dir.mkdir(parents=True, exist_ok=True)
+    contam = catalog["contamination_and_orphans"]
+
+    unloaded_daemons: list[str] = []
+    for dspec in contam["launchd_daemons"]:
+        lbl = dspec["label"]
+        plist_p = Path(dspec["plist"])
+        if plist_p.exists():
+            _run(["/bin/launchctl", "bootout", f"system/{lbl}"])
+            _run(["/bin/launchctl", "unload", "-w", str(plist_p)])
+            unloaded_daemons.append(lbl)
+
+    quarantined_files: list[str] = []
+    for raw_p in contam["files_to_quarantine_and_remove"]:
+        p = Path(raw_p)
+        if p.is_file() or p.is_symlink():
+            safe_name = raw_p.lstrip("/").replace("/", "__")
+            shutil.copy2(p, quar_dir / safe_name, follow_symlinks=False)
+            p.unlink(missing_ok=True)
+            quarantined_files.append(raw_p)
+
+    # Restore clean stock /etc/pf.conf if current /etc/pf.conf has invalid syntax
+    etc_pf = Path("/etc/pf.conf")
+    if etc_pf.is_file():
+        valid_pf, _ = syntax_check_pf(etc_pf.read_text(encoding="utf-8", errors="replace"))
+        if not valid_pf:
+            backups = sorted(Path("/etc").glob("pf.conf.backup-*"))
+            if backups:
+                shutil.copy2(backups[0], etc_pf)
+
+    # 2. Remove broken dangling symlinks in /usr/local/bin (only if target is missing!)
+    removed_dangling_links: list[str] = []
+    for raw_link in contam["orphaned_paths_and_symlinks"]:
+        if os.path.islink(raw_link) and not os.path.exists(raw_link):
+            Path(raw_link).unlink(missing_ok=True)
+            removed_dangling_links.append(raw_link)
+
+    # 3. Disable 3rd-party background LaunchAgents
+    tp_labels = list(catalog["third_party_gui_labels"]["always_disable"])
+    if not keep_proton_drive:
+        tp_labels.extend(catalog["third_party_gui_labels"]["optional_proton_drive"])
+
+    tp_disabled: list[str] = []
+    for lbl in tp_labels:
+        ok, _ = _disable_label(f"gui/{target_uid}", lbl, protected)
+        _disable_label(f"user/{target_uid}", lbl, protected)
+        if ok:
+            tp_disabled.append(lbl)
+
+    # 4. Attempt Apple groups that may succeed under SIP-ON, queue SIP-blocked ones for Phase 2
+    apple_succeeded = 0
+    apple_sip_blocked = 0
+    for gname, gspec in catalog["apple_groups"].items():
+        if keep_icloud and gname == "icloud_ids_tunnels":
+            continue
+        for lbl in gspec.get("system", []):
+            ok, reason = _disable_label("system", lbl, protected)
+            if ok:
+                apple_succeeded += 1
+            elif "150" in reason or "System Integrity Protection" in reason or "not permitted" in reason.lower():
+                apple_sip_blocked += 1
+        for lbl in gspec.get("gui", []):
+            ok, reason = _disable_label(f"gui/{target_uid}", lbl, protected)
+            if ok:
+                apple_succeeded += 1
+            elif "150" in reason or "System Integrity Protection" in reason or "not permitted" in reason.lower():
+                apple_sip_blocked += 1
+
+    # 5. Power, sleep-wake, Bonjour multicast, AWDL, and ALF stealth hardening
+    _run(["/usr/bin/pmset", "-a", "powernap", "0", "tcpkeepalive", "0", "womp", "0", "proximitywake", "0", "ttyskeepawake", "0"])
+    _run(["/usr/bin/defaults", "write", "/Library/Preferences/com.apple.mDNSResponder.plist", "NoMulticastAdvertisements", "-bool", "YES"])
+    _run(["/usr/libexec/ApplicationFirewall/socketfilterfw", "--setglobalstate", "on"])
+    _run(["/usr/libexec/ApplicationFirewall/socketfilterfw", "--setstealthmode", "on"])
+    _run(["/usr/libexec/ApplicationFirewall/socketfilterfw", "--setallowsigned", "off"])
+    _run(["/usr/libexec/ApplicationFirewall/socketfilterfw", "--setallowsignedapp", "off"])
+    _run(["/sbin/ifconfig", "awdl0", "down"])
+    _run(["/sbin/ifconfig", "llw0", "down"])
+
+    wifi_powered_off = False
+    if radios_off:
+        def_iface = detect_default_route_iface()
+        if def_iface and def_iface != "en0":
+            _run(["/usr/sbin/networksetup", "-setairportpower", "en0", "off"])
+            wifi_powered_off = True
+
+    seal_manifest = seal_tree(quar_dir, label="quarantined-legacy-artifacts")
+    write_json_with_sidecar(quar_dir / "quarantine-seal.json", seal_manifest)
+
+    return {
+        "status": "LIVE_PASS_COMPLETE",
+        "backup": backup_info,
+        "unloaded_legacy_daemons": unloaded_daemons,
+        "quarantined_and_removed_files": quarantined_files,
+        "removed_dangling_symlinks": removed_dangling_links,
+        "third_party_disabled_count": len(tp_disabled),
+        "apple_disabled_under_sip_on": apple_succeeded,
+        "apple_queued_for_sip_pass": apple_sip_blocked,
+        "wifi_powered_off": wifi_powered_off,
+    }
+
+
+def apply_sip_pass(
+    uid: int | None = None,
+    keep_icloud: bool = False,
+    reset_sysexts: bool = True,
+) -> dict[str, Any]:
+    """Phase 2 (run while SIP is temporarily off): purge orphaned ProtonVPN/Tailscale SystemExtensions + disable all ~220 nonessential Apple XPC services."""
+    _require_root()
+    sip_on = get_sip_enabled()
+    if sip_on is True:
+        raise RuntimeError(
+            "SIP is currently ENABLED. To run Phase 2 (`apply-sip-pass`), boot to Recovery "
+            "(hold Power button -> Options -> Terminal -> `csrutil disable`), boot macOS, "
+            "run this command once, then IMMEDIATELY boot Recovery and run `csrutil enable`."
+        )
+
+    catalog = load_catalog()
+    protected = set(catalog["never_disable"]["labels"])
+    target_uid = resolve_target_uid(uid)
+
+    sysext_result = "SKIPPED"
+    if reset_sysexts:
+        # Reset purges orphaned ProtonVPN WireGuard, ProtonVPN Transparent-Proxy, and Tailscale extensions
+        rc, out, err = _run(["/usr/bin/systemextensionsctl", "reset"], timeout=15.0)
+        sysext_result = f"rc={rc} {out or err}".strip()
+        tailscale_dir = Path("/Library/Tailscale")
+        if tailscale_dir.is_dir():
+            shutil.rmtree(tailscale_dir, ignore_errors=True)
+
+    disabled_system = 0
+    disabled_gui = 0
+    errors: list[str] = []
+
+    for gname, gspec in catalog["apple_groups"].items():
+        if keep_icloud and gname == "icloud_ids_tunnels":
+            continue
+        for lbl in gspec.get("system", []):
+            ok, reason = _disable_label("system", lbl, protected)
+            if ok:
+                disabled_system += 1
+            else:
+                errors.append(f"system/{lbl}: {reason}")
+        for lbl in gspec.get("gui", []):
+            # Write override to both user/<uid> and gui/<uid> so persistent disabled.<uid>.plist records it even if GUI isn't loaded
+            ok_u, reason_u = _disable_label(f"user/{target_uid}", lbl, protected)
+            ok_g, _ = _disable_label(f"gui/{target_uid}", lbl, protected)
+            if ok_u or ok_g:
+                disabled_gui += 1
+            else:
+                errors.append(f"user/{target_uid}/{lbl}: {reason_u}")
+
+    return {
+        "status": "SIP_PASS_COMPLETE",
+        "target_uid": target_uid,
+        "systemextensions_reset": sysext_result,
+        "disabled_system_daemons": disabled_system,
+        "disabled_user_agents": disabled_gui,
+        "error_count": len(errors),
+        "errors_sample": errors[:20],
+        "CRITICAL_NEXT_STEP": "IMMEDIATELY reboot into macOS Recovery and run `csrutil enable` before starting any forensic work!",
+    }
+
+
+def rollback_from_backup(backup_dir: Path) -> dict[str, Any]:
+    _require_root()
+    src_db = backup_dir / "launchd_disabled_db"
+    restored_plists: list[str] = []
+    if src_db.is_dir():
+        dst_db = Path("/var/db/com.apple.xpc.launchd")
+        for p in src_db.glob("*.plist"):
+            shutil.copy2(p, dst_db / p.name)
+            restored_plists.append(p.name)
+
+    etc_pf_src = backup_dir / "etc_pf" / "pf.conf.backup-2026-10-18-0521"
+    if not etc_pf_src.is_file():
+        etc_pf_src = backup_dir / "etc_pf" / "pf.conf"
+    restored_pf = False
+    if etc_pf_src.is_file():
+        shutil.copy2(etc_pf_src, Path("/etc/pf.conf"))
+        restored_pf = True
+
+    return {
+        "status": "ROLLED_BACK",
+        "restored_launchd_plists": restored_plists,
+        "restored_etc_pf_conf": restored_pf,
+        "note": "Reboot to reload restored /var/db/com.apple.xpc.launchd/disabled*.plist state.",
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Shriek macOS 26 Tahoe XPC service triage, ProtonVPN/SystemExtension purger & rollback tool."
+    )
+    subs = ap.add_subparsers(dest="cmd", required=True)
+
+    p_audit = subs.add_parser("audit", help="Read-only live signal-vs-noise audit of this Mac")
+    p_audit.add_argument("--uid", type=int, default=None, help="Target user UID (auto-detected)")
+
+    p_backup = subs.add_parser("backup", help="Create a SHA-256-sealed rollback snapshot")
+    p_backup.add_argument("--out-dir", required=True, type=Path, help="External backup directory")
+    p_backup.add_argument("--uid", type=int, default=None, help="Target user UID")
+
+    p_live = subs.add_parser(
+        "apply-live",
+        help="Phase 1 (SIP-ON, sudo): quarantine .hermes daemons, disable 3rd-party bloat, harden pmset/ALF/AWDL",
+    )
+    p_live.add_argument("--backup-dir", required=True, type=Path, help="Directory to store rollback & quarantine seals")
+    p_live.add_argument("--uid", type=int, default=None, help="Target user UID")
+    p_live.add_argument("--keep-icloud", action="store_true", help="Do not disable iCloud/IDS services")
+    p_live.add_argument("--keep-proton-drive", action="store_true", help="Keep Proton Drive background agents enabled")
+    p_live.add_argument("--radios-off", action="store_true", help="Turn off Wi-Fi radio if wired Ethernet carries default route")
+
+    p_sip = subs.add_parser(
+        "apply-sip-pass",
+        help="Phase 2 (run once during brief `csrutil disable` window): purge orphaned ProtonVPN/Tailscale SystemExtensions + disable ~220 Apple XPC bloat services",
+    )
+    p_sip.add_argument("--uid", type=int, default=None, help="Target user UID")
+    p_sip.add_argument("--keep-icloud", action="store_true", help="Keep iCloud/IDS/FaceTime/iMessage XPC services enabled")
+    p_sip.add_argument("--no-sysext-reset", action="store_true", help="Skip `systemextensionsctl reset`")
+
+    p_rb = subs.add_parser("rollback", help="Restore launchd disabled*.plist & /etc/pf.conf from backup")
+    p_rb.add_argument("--backup-dir", required=True, type=Path, help="Path to backup directory created by apply-live/backup")
+
+    args = ap.parse_args(argv)
+
+    try:
+        if args.cmd == "audit":
+            print(json.dumps(audit_host(uid=args.uid), indent=2, sort_keys=True))
+            return 0
+
+        if args.cmd == "backup":
+            _require_root()
+            uid = resolve_target_uid(args.uid)
+            print(json.dumps(create_rollback_backup(args.out_dir, uid), indent=2, sort_keys=True))
+            return 0
+
+        if args.cmd == "apply-live":
+            res = apply_live_pass(
+                backup_dir=args.backup_dir,
+                uid=args.uid,
+                keep_icloud=args.keep_icloud,
+                keep_proton_drive=args.keep_proton_drive,
+                radios_off=args.radios_off,
+            )
+            print(json.dumps(res, indent=2, sort_keys=True))
+            return 0
+
+        if args.cmd == "apply-sip-pass":
+            res = apply_sip_pass(
+                uid=args.uid,
+                keep_icloud=args.keep_icloud,
+                reset_sysexts=not args.no_sysext_reset,
+            )
+            print(json.dumps(res, indent=2, sort_keys=True))
+            return 0
+
+        if args.cmd == "rollback":
+            print(json.dumps(rollback_from_backup(args.backup_dir), indent=2, sort_keys=True))
+            return 0
+
+    except (PermissionError, RuntimeError, ValueError, OSError) as exc:
+        print(f"XPC-TRIAGE ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

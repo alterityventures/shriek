@@ -17,6 +17,8 @@ See [`docs/architecture/DEFSEC-ARCHITECTURE.md`](../docs/architecture/DEFSEC-ARC
 | [`mailtruth.py`](mailtruth.py) | `A3`, `A6` | Read-only IMAP witness (`SELECT ... readonly=True` + `BODY.PEEK`) logging `NEW_MSG`, `SEEN_SET`, and `SEEN_UNSET` flag transitions without altering mailbox state. |
 | [`scripts/skew_clock.sh`](scripts/skew_clock.sh) | `P1`–`P6` (passive) | Applies or verifies deterministic `mtime` schedules inside an explicitly specified external honey directory (refuses symlinks and path escapes). |
 | [`scripts/tripwire_watch.sh`](scripts/tripwire_watch.sh) | `T1`, `T5` | Polls watched/honey trees for `mtime` shifts and unexpected `lsof` readers with hourly alert deduplication. |
+| [`macos/pfwall.py`](macos/pfwall.py) | Host Network Wall | Standalone `if-bound` kernel `pf` default-deny firewall (`--out-tcp`, `--out-udp`, `--in-tcp`, `--in-udp`, zero `com.apple/*` bypass anchors, hard-drops `utun*`/`awdl0`/IPv6, 60s deadman rollback). |
+| [`macos/xpc_triage.py`](macos/xpc_triage.py) | Host XPC Lockdown | Audited macOS 26 Tahoe XPC disabler (~220 services across 7 groups + 126 hard-protected core services), `.hermes` daemon quarantine, and orphaned `ProtonVPN`/`Tailscale` `SystemExtension` purger. |
 
 ---
 

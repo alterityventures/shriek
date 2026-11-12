@@ -62,6 +62,11 @@ shriek/
 │   └── scripts/
 │       ├── skew_clock.sh                  # Deterministic mtime scheduler for external honey directories
 │       └── tripwire_watch.sh              # Parameterized mtime + lsof read-watcher
+│   └── macos/                             # Apple Silicon (Tahoe 26.x) PF default-deny wall & XPC lockdown
+│       ├── pfwall.py                      # Standalone if-bound PF default-deny firewall + 60s deadman safety
+│       ├── xpc_triage.py                  # Curated 220-service XPC disabler + ProtonVPN/SystemExtension purger
+│       ├── services_catalog.json          # Ground-truth Tahoe 26.7.2 never_disable + 7 XPC bloat groups
+│       └── shriek_macos_lockdown.sh       # Operator entrypoint (audit, pf-up, phase1-live, phase2-sip-off)
 ├── forensics/                             # Stream 2: Self-Contained Forensic Pipeline
 │   ├── ACTIVE.md                          # Pluggable stage-contract -> instrument pointer table
 │   ├── containers/Dockerfile.forensics    # Non-root boxed identifier/dissector container
