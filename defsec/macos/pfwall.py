@@ -954,11 +954,87 @@ def render_captive_portal_ruleset(iface: str) -> str:
     )
 
 
-def apply_kernel_hardening(*, allow_ipv6: bool = False, allow_awdl: bool = False) -> None:
-    """Enforce anti-MITM IPv4/ICMP/IPv6 sysctls and keep AWDL/LLW/AP1 interfaces administratively down."""
+def _strip_nonloopback_ipv6_addrs(
+    ifconfig_output: str | None = None,
+    *,
+    dry_run: bool = False,
+) -> list[str]:
+    """Remove link-local/global inet6 addresses from physical/mesh NICs when IPv6 is disallowed."""
+    raw = ifconfig_output
+    if raw is None:
+        proc = subprocess.run(["/sbin/ifconfig", "-a"], capture_output=True, text=True, check=False)
+        raw = proc.stdout if proc.returncode == 0 else ""
+
+    removed: list[str] = []
+    cur_if: str | None = None
+    for line in raw.splitlines():
+        if line and not line[0].isspace() and ":" in line:
+            cur_if = line.split(":", 1)[0].strip()
+            continue
+        if not cur_if or cur_if == "lo0" or cur_if.startswith("utun"):
+            continue
+        s = line.strip()
+        if s.startswith("inet6 "):
+            toks = s.split()
+            if len(toks) >= 2:
+                addr = toks[1].split("%", 1)[0]
+                if dry_run:
+                    removed.append(f"{cur_if}:{addr}")
+                    continue
+                rc = subprocess.run(
+                    ["/sbin/ifconfig", cur_if, "inet6", addr, "delete"],
+                    capture_output=True,
+                    check=False,
+                ).returncode
+                if rc == 0:
+                    removed.append(f"{cur_if}:{addr}")
+    return removed
+
+
+def apply_kernel_hardening(
+    *,
+    allow_ipv6: bool = False,
+    allow_awdl: bool = False,
+    active_wan_iface: str | None = None,
+) -> None:
+    """Enforce anti-MITM sysctls, down-then-destroy L2 bridges/legacy tunnels, down idle NICs, and strip link-local IPv6."""
     sysctl_bin = shutil.which("sysctl") or "/usr/sbin/sysctl"
+    ns_bin = shutil.which("networksetup") or "/usr/sbin/networksetup"
     for oid, val in HOSTILE_NET_SYSCTLS:
         subprocess.run([sysctl_bin, "-w", f"{oid}={val}"], capture_output=True, check=False)
+
+    # Down then destroy Thunderbolt Bridge (clears PROMISC on en1/en2) and legacy RFC4213/3056 tunnels (gif0/stf0)
+    for destroy_if in ("bridge0", "gif0", "stf0"):
+        if destroy_if != active_wan_iface:
+            subprocess.run(["/sbin/ifconfig", destroy_if, "down"], capture_output=True, check=False)
+            subprocess.run(
+                ["/sbin/ifconfig", destroy_if, "destroy"], capture_output=True, check=False
+            )
+
+    subprocess.run(
+        [ns_bin, "-setnetworkserviceenabled", "Thunderbolt Bridge", "off"],
+        capture_output=True,
+        check=False,
+    )
+    subprocess.run(
+        [ns_bin, "-removenetworkservice", "Thunderbolt Bridge"],
+        capture_output=True,
+        check=False,
+    )
+
+    # Keep Thunderbolt bridge member ports (en1, en2) and idle companion ports (en3, en4) administratively down
+    for idle_if in ("en1", "en2", "en3", "en4"):
+        if active_wan_iface and idle_if != active_wan_iface:
+            subprocess.run(["/sbin/ifconfig", idle_if, "down"], capture_output=True, check=False)
+        elif not active_wan_iface and idle_if in ("en1", "en2"):
+            subprocess.run(["/sbin/ifconfig", idle_if, "down"], capture_output=True, check=False)
+
+    # When operating on a wired Ethernet uplink, ensure Wi-Fi enX also drops its UP flag
+    wifi_devs = discover_wifi_ifaces()
+    if active_wan_iface and active_wan_iface not in wifi_devs:
+        for wdev in wifi_devs:
+            subprocess.run(["/sbin/ifconfig", wdev, "down"], capture_output=True, check=False)
+
     if not allow_ipv6:
         for oid6 in (
             "net.inet6.ip6.accept_rtadv=0",
@@ -966,6 +1042,16 @@ def apply_kernel_hardening(*, allow_ipv6: bool = False, allow_awdl: bool = False
             "net.inet6.ip6.forwarding=0",
         ):
             subprocess.run([sysctl_bin, "-w", oid6], capture_output=True, check=False)
+        svcs_proc = subprocess.run(
+            [ns_bin, "-listallnetworkservices"], capture_output=True, text=True, check=False
+        )
+        if svcs_proc.returncode == 0:
+            for ln in svcs_proc.stdout.splitlines()[1:]:
+                svc = ln.strip().lstrip("*").strip()
+                if svc:
+                    subprocess.run([ns_bin, "-setv6off", svc], capture_output=True, check=False)
+        _strip_nonloopback_ipv6_addrs()
+
     if not allow_awdl:
         for mesh_if in ("awdl0", "llw0", "ap1"):
             subprocess.run(["/sbin/ifconfig", mesh_if, "down"], capture_output=True, check=False)
@@ -1106,6 +1192,7 @@ def apply_ruleset(
     apply_kernel_hardening(
         allow_ipv6=bool(policy_meta.get("allow_ipv6", False)),
         allow_awdl=bool(policy_meta.get("allow_awdl", False)),
+        active_wan_iface=policy_meta.get("resolved_iface"),
     )
 
     # Preserve a clean backup of /etc/pf.conf if none exists yet (prefer valid stock backup if /etc/pf.conf was corrupted)
@@ -1189,12 +1276,13 @@ def ensure_boot_policy() -> dict[str, Any]:
         CAPTIVE_CONF_FILE.unlink(missing_ok=True)
 
     meta = json.loads(ETC_SHRIEK_PF_STATE.read_text(encoding="utf-8"))
+    iface_cfg = meta.get("iface_mode", "auto")
+    iface = resolve_iface_mode(iface_cfg)
     apply_kernel_hardening(
         allow_ipv6=bool(meta.get("allow_ipv6", False)),
         allow_awdl=bool(meta.get("allow_awdl", False)),
+        active_wan_iface=iface,
     )
-    iface_cfg = meta.get("iface_mode", "auto")
-    iface = resolve_iface_mode(iface_cfg)
     if not iface and iface_cfg == "auto" and meta.get("profile") in ("hostile-wifi", "hotel"):
         # Keep hotel/hostile-wifi armed on en0 prior to AP association so DHCP works with zero pre-join exposure
         wifi_devs = sorted(discover_wifi_ifaces())

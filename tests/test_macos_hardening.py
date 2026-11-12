@@ -8,7 +8,9 @@ import unittest
 from pathlib import Path
 
 import json
+import plistlib
 from defsec.macos.pfwall import (
+    _strip_nonloopback_ipv6_addrs,
     detect_default_route_iface,
     discover_wifi_ifaces,
     inspect_dhcp_anomalies,
@@ -21,11 +23,14 @@ from defsec.macos.pfwall import (
     syntax_check_pf,
 )
 from defsec.macos.xpc_triage import (
+    ROOT_PENTEST_REMOVAL_PATHS,
     audit_proton_library,
+    find_python_framework_symlinks,
     load_catalog,
     parse_launchctl_disabled,
     quarantine_proton_library,
     validate_catalog,
+    write_chrome_managed_policy,
 )
 
 
@@ -426,6 +431,60 @@ class TestMacOSXPCServiceCatalog(unittest.TestCase):
             self.assertTrue(precious_file.exists())
             self.assertFalse(drive_cache.exists())
             self.assertEqual(len(qdrive["skipped_cloudstorage_paths"]), 1)
+
+    def test_ipv6_link_local_stripper_and_pentest_remediation_helpers(self) -> None:
+        sample_ifconfig = (
+            "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n"
+            "\tinet 127.0.0.1 netmask 0xff000000\n"
+            "\tinet6 ::1 prefixlen 128\n"
+            "\tinet6 fe80::1%lo0 prefixlen 64 scopeid 0x1\n"
+            "en7: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+            "\tinet6 fe80::1c2d:8d28:5a27:cdd8%en7 prefixlen 64 secured scopeid 0x10\n"
+            "\tinet 192.168.1.50 netmask 0xffffff00 broadcast 192.168.1.255\n"
+            "llw0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+            "\tinet6 fe80::701e:d3ff:fee1:4dc1%llw0 prefixlen 64 scopeid 0x12\n"
+            "utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380\n"
+            "\tinet6 fe80::abcd:1234%utun4 prefixlen 64 scopeid 0x18\n"
+        )
+        stripped = _strip_nonloopback_ipv6_addrs(sample_ifconfig, dry_run=True)
+        self.assertEqual(
+            stripped,
+            [
+                "en7:fe80::1c2d:8d28:5a27:cdd8",
+                "llw0:fe80::701e:d3ff:fee1:4dc1",
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            bin_dir = tpath / "usr_local_bin"
+            bin_dir.mkdir()
+            valid_target = tpath / "mullvad_real"
+            valid_target.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            mullvad_link = bin_dir / "mullvad"
+            mullvad_link.symlink_to(valid_target)
+            py_link = bin_dir / "python3.14"
+            py_link.symlink_to("/Library/Frameworks/Python.framework/Versions/3.14/bin/python3.14")
+            pyt_link = bin_dir / "python3.14t"
+            pyt_link.symlink_to("/Library/Frameworks/PythonT.framework/Versions/3.14/bin/python3.14t")
+            dangling = bin_dir / "tailscale"
+            dangling.symlink_to(tpath / "missing_tailscale")
+
+            found = find_python_framework_symlinks(bin_dir)
+            self.assertEqual([p.name for p in found], ["python3.14", "python3.14t", "tailscale"])
+
+            managed_plist = tpath / "Managed Preferences/com.google.Chrome.plist"
+            managed_plist.parent.mkdir(parents=True)
+            managed_plist.write_bytes(plistlib.dumps({"ExistingPolicy": True}))
+            write_chrome_managed_policy([managed_plist])
+            parsed = plistlib.loads(managed_plist.read_bytes())
+            self.assertEqual(parsed, {"ExistingPolicy": True, "EnableMediaRouter": False})
+
+        self.assertIn("/Library/Filesystems/tuxera_ntfs.fs", ROOT_PENTEST_REMOVAL_PATHS)
+        self.assertIn("/opt/local", ROOT_PENTEST_REMOVAL_PATHS)
+        self.assertNotIn("/Applications/Mullvad VPN.app", ROOT_PENTEST_REMOVAL_PATHS)
+        self.assertNotIn("/Applications/Wireshark.app", ROOT_PENTEST_REMOVAL_PATHS)
 
 
 if __name__ == "__main__":

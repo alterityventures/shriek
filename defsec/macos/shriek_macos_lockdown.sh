@@ -86,6 +86,9 @@ case "$CMD" in
   phase2-sip-off)
     python3 -m defsec.macos.xpc_triage apply-sip-pass "$@"
     ;;
+  pentest-remediate)
+    python3 -m defsec.macos.xpc_triage pentest-remediate "$@"
+    ;;
   rollback)
     BACKUP_DIR="${1:-/var/root/shriek-macos-backup}"
     python3 -m defsec.macos.xpc_triage rollback --backup-dir "$BACKUP_DIR"
@@ -112,6 +115,7 @@ Usage: shriek_macos_lockdown.sh <command> [options]
   hotel-off      [flags]          Power off Wi-Fi radio, flush hotel states, and restore strict wired-only auto-wired mode
   phase1-live [backup_dir] [...]  Quarantine .hermes daemons/agents, disable 3rd-party bloat, lock pmset/AWDL
   phase2-sip-off [--keep-icloud]  Purge orphaned ProtonVPN/Tailscale SystemExtensions + disable ~250 Apple XPCs
+  pentest-remediate               Root attack-surface purge (Tuxera SUID, MacPorts, Python.org, world-writable dirs, access_bpf, bridge0/IPv6)
   rollback [backup_dir]           Restore pre-hardening launchd & /etc/pf.conf state
 EOF
     exit 0

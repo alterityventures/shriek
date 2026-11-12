@@ -20,15 +20,23 @@ import datetime as dt
 import hashlib
 import json
 import os
+import plistlib
 import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
-from defsec.macos.pfwall import detect_default_route_iface, syntax_check_pf
+from defsec.macos.pfwall import (
+    apply_kernel_hardening,
+    detect_default_route_iface,
+    ensure_boot_policy,
+    install_launchdaemon,
+    syntax_check_pf,
+)
 from defsec.seal import seal_tree, write_json_with_sidecar
 
 CATALOG_PATH = Path(__file__).resolve().parent / "services_catalog.json"
@@ -844,6 +852,247 @@ def quarantine_proton_library(
     }
 
 
+ROOT_PENTEST_REMOVAL_PATHS: tuple[str, ...] = (
+    "/Library/Filesystems/tuxera_ntfs.fs",
+    "/Library/Application Support/Tuxera NTFS",
+    "/usr/local/bin/tntfs",
+    "/usr/local/sbin/mount_tuxera_ntfs",
+    "/usr/local/sbin/newfs_tuxera_ntfs",
+    "/Applications/Mounty.app",
+    "/usr/local/bin/tailscale",
+    "/opt/local",
+    "/Library/Frameworks/Python.framework",
+    "/Library/Frameworks/PythonT.framework",
+    "/Applications/Python 3.14",
+    "/Applications/Adobe Acrobat DC",
+    "/Library/Application Support/Adobe",
+    "/Library/Application Support/regid.1986-12.com.adobe",
+    "/Library/Application Support/.excire-foto",
+    "/Library/Google/Chrome/NativeMessagingHosts/com.adobe.acrobat.chrome_webcapture.json",
+    "/Library/Application Support/Mozilla",
+    "/Applications/Canon Utilities",
+    "/Library/Application Support/Canon",
+    "/Library/Application Support/Microsoft",
+    "/Library/Application Support/Wireshark",
+    "/etc/paths.d/Wireshark",
+    "/etc/manpaths.d/Wireshark",
+)
+
+ROOT_BLOAT_PLIST_PREFIXES: tuple[str, ...] = (
+    "com.tuxera.",
+    "com.adobe.",
+    "com.microsoft.",
+    "org.wireshark.ChmodBPF",
+    "org.macports.",
+    "jp.co.canon.",
+    "com.canon.",
+)
+
+ROOT_PKG_RECEIPTS_TO_FORGET: tuple[str, ...] = (
+    "com.tuxera.pkg.Tuxera_NTFS",
+    "org.macports.MacPorts",
+    "org.wireshark.ChmodBPF.pkg",
+    "org.python.Python.PythonFramework-3.14",
+    "org.python.Python.PythonApplications-3.14",
+    "org.python.Python.PythonUnixTools-3.14",
+    "org.python.Python.PythonDocumentation-3.14",
+)
+
+
+def find_python_framework_symlinks(bin_dir: Path) -> list[Path]:
+    """Locate Python.org framework symlinks or broken dangling symlinks in `bin_dir` without touching Mullvad."""
+    if not bin_dir.is_dir():
+        return []
+    targets: list[Path] = []
+    for entry in sorted(bin_dir.iterdir()):
+        if not entry.is_symlink():
+            continue
+        if entry.name.startswith("mullvad"):
+            continue
+        try:
+            link_dest = os.readlink(entry)
+        except OSError:
+            continue
+        if (
+            "Python.framework" in link_dest
+            or "PythonT.framework" in link_dest
+            or not entry.exists()
+        ):
+            targets.append(entry)
+    return targets
+
+
+def write_chrome_managed_policy(pref_paths: list[Path] | tuple[Path, ...]) -> list[str]:
+    """Enforce `EnableMediaRouter = False` in Chrome plist preferences to silence `*.5353` mDNS sockets."""
+    written: list[str] = []
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    for path in pref_paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        existing: dict[str, Any] = {}
+        if path.is_file():
+            try:
+                loaded = plistlib.loads(path.read_bytes())
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except Exception:
+                existing = {}
+        existing["EnableMediaRouter"] = False
+        path.write_bytes(plistlib.dumps(existing, fmt=plistlib.FMT_XML))
+        os.chmod(path, 0o644)
+        if is_root:
+            os.chown(path, 0, 0)
+        written.append(str(path))
+    return written
+
+
+def pentest_remediate_root(
+    uid: int | None = None,
+    lock_applications_ownership: bool = True,
+) -> dict[str, Any]:
+    """Execute root-tier attack-surface remediation: SUID purge, MacPorts/Python.org removal, DAC lock, and kernel NIC teardown."""
+    _require_root()
+    catalog = load_catalog()
+    protected = set(catalog["never_disable"]["labels"])
+    target_uid = resolve_target_uid(uid)
+    try:
+        target_user = pwd.getpwuid(target_uid).pw_name
+    except KeyError:
+        target_user = ""
+
+    # 1. Unload and delete root LaunchDaemons & LaunchAgents belonging to removed bloat
+    removed_plists: list[str] = []
+    for plist_dir, dom in (
+        (Path("/Library/LaunchDaemons"), "system"),
+        (Path("/Library/LaunchAgents"), f"gui/{target_uid}"),
+    ):
+        if not plist_dir.is_dir():
+            continue
+        for pl in sorted(plist_dir.glob("*.plist")):
+            if any(pl.name.startswith(pref) for pref in ROOT_BLOAT_PLIST_PREFIXES):
+                lbl = pl.stem
+                _run(["/bin/launchctl", "bootout", f"{dom}/{lbl}"])
+                _run(["/bin/launchctl", "disable", f"{dom}/{lbl}"])
+                pl.unlink(missing_ok=True)
+                removed_plists.append(str(pl))
+
+    # 2. Remove Tuxera NTFS (4x SUID-root), MacPorts (/opt/local), Python.org 3.14, and root bloat/world-writable dirs
+    removed_paths: list[str] = []
+    for raw_p in ROOT_PENTEST_REMOVAL_PATHS:
+        p = Path(raw_p)
+        if p.is_symlink() or p.is_file():
+            p.unlink(missing_ok=True)
+            removed_paths.append(raw_p)
+        elif p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+            if not p.exists():
+                removed_paths.append(raw_p)
+
+    # 3. Clean Python.org & dangling symlinks in /usr/local/bin while preserving Mullvad CLI symlinks
+    removed_usr_local_links: list[str] = []
+    for sym in find_python_framework_symlinks(Path("/usr/local/bin")):
+        sym.unlink(missing_ok=True)
+        removed_usr_local_links.append(str(sym))
+
+    # 4. Forget stale installer receipts
+    forgotten_receipts: list[str] = []
+    for pkg_id in ROOT_PKG_RECEIPTS_TO_FORGET:
+        rc, _, _ = _run(["/usr/sbin/pkgutil", "--forget", pkg_id])
+        if rc == 0:
+            forgotten_receipts.append(pkg_id)
+
+    # 5. Strip world-writable bits on /Library/Preferences/Audio/Data and /Library/Application Support top-level dirs
+    hardened_modes: list[str] = []
+    audio_data = Path("/Library/Preferences/Audio/Data")
+    if audio_data.exists() and not audio_data.is_symlink():
+        st_mode = audio_data.stat().st_mode
+        if st_mode & stat.S_IWOTH:
+            os.chmod(audio_data, stat.S_IMODE(st_mode) & ~stat.S_IWOTH)
+            hardened_modes.append(str(audio_data))
+
+    lib_app_sup = Path("/Library/Application Support")
+    if lib_app_sup.is_dir():
+        for child in sorted(lib_app_sup.iterdir()):
+            if child.is_symlink():
+                continue
+            try:
+                cmode = child.stat().st_mode
+                if cmode & stat.S_IWOTH:
+                    os.chmod(child, stat.S_IMODE(cmode) & ~stat.S_IWOTH)
+                    hardened_modes.append(str(child))
+            except OSError:
+                continue
+
+    # 6. Remove unprivileged user from Wireshark `access_bpf` packet-capture group
+    bpf_group_removed = False
+    if target_user:
+        rc_bpf, _, _ = _run(
+            ["/usr/sbin/dseditgroup", "-o", "edit", "-d", target_user, "-t", "user", "access_bpf"]
+        )
+        bpf_group_removed = rc_bpf == 0
+
+    # 7. Enforce Chrome EnableMediaRouter=False to eliminate 14x wildcard *.5353 mDNS listeners
+    chrome_policies = write_chrome_managed_policy(
+        (
+            Path("/Library/Managed Preferences/com.google.Chrome.plist"),
+            Path("/Library/Preferences/com.google.Chrome.plist"),
+        )
+    )
+
+    # 8. Disable Continuity replication & GoogleUpdater labels in user/gui domains
+    for extra_lbl in (
+        "com.apple.replicatord",
+        "com.apple.rapportd",
+        "com.google.GoogleUpdater.wake",
+        "com.google.keystone.agent",
+        "com.google.keystone.xpcservice",
+    ):
+        _disable_label(f"gui/{target_uid}", extra_lbl, protected)
+        _disable_label(f"user/{target_uid}", extra_lbl, protected)
+
+    # 9. Lock /Applications bundle ownership to root:wheel and strip group/other write bits
+    locked_apps: list[str] = []
+    apps_dir = Path("/Applications")
+    if lock_applications_ownership and apps_dir.is_dir():
+        for entry in sorted(apps_dir.iterdir()):
+            if entry.is_symlink() or entry.name in (
+                ".localized",
+                ".DS_Store",
+                "Safari.app",
+                "Google Chrome Beta.app",
+            ):
+                continue
+            _run(["/usr/sbin/chown", "-RP", "root:wheel", str(entry)], timeout=30.0)
+            _run(["/bin/chmod", "-R", "go-w", str(entry)], timeout=30.0)
+            locked_apps.append(entry.name)
+
+    # 10. Down-then-destroy bridge0/gif0/stf0, down idle NICs, kill link-local IPv6, and persist via LaunchDaemon
+    wan_iface = detect_default_route_iface()
+    apply_kernel_hardening(
+        allow_ipv6=False,
+        allow_awdl=False,
+        active_wan_iface=wan_iface,
+    )
+    daemon_res = install_launchdaemon()
+    boot_res = ensure_boot_policy()
+
+    return {
+        "status": "PENTEST_ROOT_REMEDIATION_COMPLETE",
+        "target_uid": target_uid,
+        "removed_launchd_plists": removed_plists,
+        "removed_root_paths": removed_paths,
+        "removed_usr_local_symlinks": removed_usr_local_links,
+        "forgotten_pkg_receipts": forgotten_receipts,
+        "world_writable_stripped": hardened_modes,
+        "access_bpf_membership_removed": bpf_group_removed,
+        "chrome_media_router_disabled_plists": chrome_policies,
+        "locked_applications_count": len(locked_apps),
+        "locked_applications": locked_apps,
+        "active_wan_iface": wan_iface,
+        "pfwall_daemon": daemon_res.get("status"),
+        "pfwall_boot_policy": boot_res.get("status"),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Shriek macOS 26 Tahoe XPC service triage, ProtonVPN/SystemExtension purger & rollback tool."
@@ -901,11 +1150,26 @@ def main(argv: list[str] | None = None) -> int:
     p_ph.add_argument("--uid", type=int, default=None, help="Target user UID")
     p_ph.add_argument("--keep-hermes-dir", action="store_true", help="Keep ~/.hermes directory after unloading daemons")
 
+    p_pr = subs.add_parser(
+        "pentest-remediate",
+        help="Root pentest remediation: purge Tuxera SUID, MacPorts, Python.org, root bloat, access_bpf, world-writable dirs, and bridge0/IPv6",
+    )
+    p_pr.add_argument("--uid", type=int, default=None, help="Target user UID")
+    p_pr.add_argument("--skip-app-chown", action="store_true", help="Skip chown root:wheel on /Applications")
+
     args = ap.parse_args(argv)
 
     try:
         if args.cmd == "audit":
             print(json.dumps(audit_host(uid=args.uid), indent=2, sort_keys=True))
+            return 0
+
+        if args.cmd == "pentest-remediate":
+            res = pentest_remediate_root(
+                uid=args.uid,
+                lock_applications_ownership=not args.skip_app_chown,
+            )
+            print(json.dumps(res, indent=2, sort_keys=True))
             return 0
 
         if args.cmd == "purge-hermes":
