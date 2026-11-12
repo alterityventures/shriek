@@ -927,22 +927,42 @@ def write_chrome_managed_policy(pref_paths: list[Path] | tuple[Path, ...]) -> li
     written: list[str] = []
     is_root = hasattr(os, "geteuid") and os.geteuid() == 0
     for path in pref_paths:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        existing: dict[str, Any] = {}
-        if path.is_file():
-            try:
-                loaded = plistlib.loads(path.read_bytes())
-                if isinstance(loaded, dict):
-                    existing = loaded
-            except Exception:
-                existing = {}
-        existing["EnableMediaRouter"] = False
-        path.write_bytes(plistlib.dumps(existing, fmt=plistlib.FMT_XML))
-        os.chmod(path, 0o644)
-        if is_root:
-            os.chown(path, 0, 0)
-        written.append(str(path))
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            existing: dict[str, Any] = {}
+            if path.is_file():
+                try:
+                    loaded = plistlib.loads(path.read_bytes())
+                    if isinstance(loaded, dict):
+                        existing = loaded
+                except Exception:
+                    existing = {}
+            existing["EnableMediaRouter"] = False
+            path.write_bytes(plistlib.dumps(existing, fmt=plistlib.FMT_XML))
+            os.chmod(path, 0o644)
+            if is_root:
+                os.chown(path, 0, 0)
+            written.append(str(path))
+        except OSError:
+            continue
     return written
+
+
+def _strip_world_writable_if_unrestricted(target: Path) -> tuple[bool, str | None]:
+    """Strip `o+w` from `target` unless protected by XNU SIP (`SF_RESTRICTED`) or Data Vault."""
+    sf_restricted = getattr(stat, "SF_RESTRICTED", 0x00080000)
+    try:
+        if target.is_symlink() or not target.exists():
+            return False, None
+        st = target.stat()
+        if getattr(st, "st_flags", 0) & sf_restricted:
+            return False, f"sip_restricted:{target}"
+        if st.st_mode & stat.S_IWOTH:
+            os.chmod(target, stat.S_IMODE(st.st_mode) & ~stat.S_IWOTH)
+            return True, None
+        return False, None
+    except OSError as exc:
+        return False, f"{target}:{exc.errno or 'oserror'}"
 
 
 def pentest_remediate_root(
@@ -972,26 +992,35 @@ def pentest_remediate_root(
                 lbl = pl.stem
                 _run(["/bin/launchctl", "bootout", f"{dom}/{lbl}"])
                 _run(["/bin/launchctl", "disable", f"{dom}/{lbl}"])
-                pl.unlink(missing_ok=True)
-                removed_plists.append(str(pl))
+                try:
+                    pl.unlink(missing_ok=True)
+                    removed_plists.append(str(pl))
+                except OSError:
+                    continue
 
     # 2. Remove Tuxera NTFS (4x SUID-root), MacPorts (/opt/local), Python.org 3.14, and root bloat/world-writable dirs
     removed_paths: list[str] = []
     for raw_p in ROOT_PENTEST_REMOVAL_PATHS:
         p = Path(raw_p)
-        if p.is_symlink() or p.is_file():
-            p.unlink(missing_ok=True)
-            removed_paths.append(raw_p)
-        elif p.is_dir():
-            shutil.rmtree(p, ignore_errors=True)
-            if not p.exists():
+        try:
+            if p.is_symlink() or p.is_file():
+                p.unlink(missing_ok=True)
                 removed_paths.append(raw_p)
+            elif p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+                if not p.exists():
+                    removed_paths.append(raw_p)
+        except OSError:
+            continue
 
     # 3. Clean Python.org & dangling symlinks in /usr/local/bin while preserving Mullvad CLI symlinks
     removed_usr_local_links: list[str] = []
     for sym in find_python_framework_symlinks(Path("/usr/local/bin")):
-        sym.unlink(missing_ok=True)
-        removed_usr_local_links.append(str(sym))
+        try:
+            sym.unlink(missing_ok=True)
+            removed_usr_local_links.append(str(sym))
+        except OSError:
+            continue
 
     # 4. Forget stale installer receipts
     forgotten_receipts: list[str] = []
@@ -1000,27 +1029,29 @@ def pentest_remediate_root(
         if rc == 0:
             forgotten_receipts.append(pkg_id)
 
-    # 5. Strip world-writable bits on /Library/Preferences/Audio/Data and /Library/Application Support top-level dirs
+    # 5. Strip world-writable bits on non-SIP-restricted /Library paths (skipping SF_RESTRICTED AudioSettings vault)
     hardened_modes: list[str] = []
-    audio_data = Path("/Library/Preferences/Audio/Data")
-    if audio_data.exists() and not audio_data.is_symlink():
-        st_mode = audio_data.stat().st_mode
-        if st_mode & stat.S_IWOTH:
-            os.chmod(audio_data, stat.S_IMODE(st_mode) & ~stat.S_IWOTH)
-            hardened_modes.append(str(audio_data))
+    skipped_sip_modes: list[str] = []
+    changed_audio, note_audio = _strip_world_writable_if_unrestricted(
+        Path("/Library/Preferences/Audio/Data")
+    )
+    if changed_audio:
+        hardened_modes.append("/Library/Preferences/Audio/Data")
+    elif note_audio:
+        skipped_sip_modes.append(note_audio)
 
     lib_app_sup = Path("/Library/Application Support")
     if lib_app_sup.is_dir():
-        for child in sorted(lib_app_sup.iterdir()):
-            if child.is_symlink():
-                continue
-            try:
-                cmode = child.stat().st_mode
-                if cmode & stat.S_IWOTH:
-                    os.chmod(child, stat.S_IMODE(cmode) & ~stat.S_IWOTH)
-                    hardened_modes.append(str(child))
-            except OSError:
-                continue
+        try:
+            children = sorted(lib_app_sup.iterdir())
+        except OSError:
+            children = []
+        for child in children:
+            changed_c, note_c = _strip_world_writable_if_unrestricted(child)
+            if changed_c:
+                hardened_modes.append(str(child))
+            elif note_c:
+                skipped_sip_modes.append(note_c)
 
     # 6. Remove unprivileged user from Wireshark `access_bpf` packet-capture group
     bpf_group_removed = False
@@ -1058,11 +1089,12 @@ def pentest_remediate_root(
                 ".localized",
                 ".DS_Store",
                 "Safari.app",
+                "Utilities",
                 "Google Chrome Beta.app",
             ):
                 continue
-            _run(["/usr/sbin/chown", "-RP", "root:wheel", str(entry)], timeout=30.0)
-            _run(["/bin/chmod", "-R", "go-w", str(entry)], timeout=30.0)
+            _run(["/usr/sbin/chown", "-RP", "root:wheel", str(entry)], timeout=60.0)
+            _run(["/bin/chmod", "-R", "go-w", str(entry)], timeout=60.0)
             locked_apps.append(entry.name)
 
     # 10. Down-then-destroy bridge0/gif0/stf0, down idle NICs, kill link-local IPv6, and persist via LaunchDaemon
@@ -1083,6 +1115,7 @@ def pentest_remediate_root(
         "removed_usr_local_symlinks": removed_usr_local_links,
         "forgotten_pkg_receipts": forgotten_receipts,
         "world_writable_stripped": hardened_modes,
+        "sip_protected_paths_skipped": skipped_sip_modes,
         "access_bpf_membership_removed": bpf_group_removed,
         "chrome_media_router_disabled_plists": chrome_policies,
         "locked_applications_count": len(locked_apps),

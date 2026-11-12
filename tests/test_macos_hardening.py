@@ -24,6 +24,7 @@ from defsec.macos.pfwall import (
 )
 from defsec.macos.xpc_triage import (
     ROOT_PENTEST_REMOVAL_PATHS,
+    _strip_world_writable_if_unrestricted,
     audit_proton_library,
     find_python_framework_symlinks,
     load_catalog,
@@ -480,6 +481,20 @@ class TestMacOSXPCServiceCatalog(unittest.TestCase):
             write_chrome_managed_policy([managed_plist])
             parsed = plistlib.loads(managed_plist.read_bytes())
             self.assertEqual(parsed, {"ExistingPolicy": True, "EnableMediaRouter": False})
+
+            ww_dir = tpath / "world_writable"
+            ww_dir.mkdir()
+            os.chmod(ww_dir, 0o777)
+            changed_ww, note_ww = _strip_world_writable_if_unrestricted(ww_dir)
+            self.assertTrue(changed_ww)
+            self.assertIsNone(note_ww)
+            self.assertEqual(ww_dir.stat().st_mode & 0o002, 0)
+
+        sip_audio = Path("/Library/Preferences/Audio/Data")
+        if sip_audio.exists():
+            changed_sip, note_sip = _strip_world_writable_if_unrestricted(sip_audio)
+            self.assertFalse(changed_sip)
+            self.assertEqual(note_sip, "sip_restricted:/Library/Preferences/Audio/Data")
 
         self.assertIn("/Library/Filesystems/tuxera_ntfs.fs", ROOT_PENTEST_REMOVAL_PATHS)
         self.assertIn("/opt/local", ROOT_PENTEST_REMOVAL_PATHS)
