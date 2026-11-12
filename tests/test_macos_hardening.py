@@ -7,9 +7,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import json
 from defsec.macos.pfwall import (
     detect_default_route_iface,
     discover_wifi_ifaces,
+    inspect_dhcp_anomalies,
+    load_mullvad_relay_tables,
     parse_ip_list,
     parse_port_list,
     render_captive_portal_ruleset,
@@ -221,6 +224,103 @@ class TestMacOSPFWall(unittest.TestCase):
         self.assertIn("block drop in log quick on $wan_if inet proto icmp all", captive)
         ok_cap, msg_cap = syntax_check_pf(captive)
         self.assertTrue(ok_cap, msg=f"pfctl -nf rejected captive-portal ruleset: {msg_cap}")
+
+    def test_worst_case_hotel_profile_radix_pinning_and_tunnelvision_defense(self) -> None:
+        sample_relays = {
+            "wireguard": {
+                "port_ranges": [[53, 53], [123, 123], [4000, 33433], [33565, 51820]],
+                "shadowsocks_port_ranges": [[51900, 51949]],
+                "relays": [
+                    {
+                        "hostname": "au-syd-wg-001",
+                        "active": True,
+                        "location": "au-syd",
+                        "ipv4_addr_in": "146.70.201.2",
+                        "shadowsocks_extra_addr_in": ["146.70.201.12", "2a04::1"],
+                        "features": {"quic": {"addr_in": ["146.70.201.8", "2a04::2"]}},
+                    },
+                    {
+                        "hostname": "se-sto-wg-001",
+                        "active": True,
+                        "location": "se-sto",
+                        "ipv4_addr_in": "185.213.154.68",
+                        "shadowsocks_extra_addr_in": [],
+                        "features": None,
+                    },
+                ],
+            },
+            "bridge": {
+                "relays": [
+                    {"hostname": "au-syd-br-001", "active": True, "ipv4_addr_in": "146.70.141.154"}
+                ]
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            relays_path = Path(tmp) / "relays.json"
+            relays_path.write_text(json.dumps(sample_relays), encoding="utf-8")
+
+            tables_au = load_mullvad_relay_tables(relays_json_path=relays_path, relay_country="au")
+            self.assertEqual(tables_au["wg_peers"], ["146.70.201.2"])
+            self.assertEqual(tables_au["quic_peers"], ["146.70.201.8"])
+            self.assertIn("146.70.201.12", tables_au["tcp_peers"])
+            self.assertIn("45.83.223.196", tables_au["tcp_peers"])
+            self.assertNotIn("185.213.154.68", tables_au["wg_peers"])
+
+            with self.assertRaises(ValueError):
+                load_mullvad_relay_tables(relays_json_path=relays_path, relay_country="zz")
+
+            hotel_rules = render_pf_ruleset(
+                iface="en0",
+                profile="hotel",
+                out_tcp=[53, 443],
+                out_udp=[53, 123],
+                in_tcp=[22],  # Must be stripped on hotel profile
+                dns_servers=["10.64.0.1", "100.64.0.0/26"],
+                relay_country="au",
+                relays_json_path=relays_path,
+            )
+            # Zero 'to any' rules on physical WAN (except DHCP UDP port 67)!
+            for line in hotel_rules.splitlines():
+                if line.startswith("pass out quick on $wan_if") and "port 67" not in line:
+                    self.assertNotIn(" to any ", line, f"Leak risk 'to any' found on WAN: {line}")
+
+            self.assertIn("table <shriek_wg_peers> const { 146.70.201.2 }", hotel_rules)
+            self.assertIn("table <shriek_quic_peers> const { 146.70.201.8 }", hotel_rules)
+            self.assertIn("to <shriek_quic_peers> port 443 keep state", hotel_rules)
+            self.assertIn("to <shriek_tcp_peers> port { 80, 443, 5001 } user root flags any keep state", hotel_rules)
+            self.assertIn("table <shriek_inner_bogon> const", hotel_rules)
+            self.assertIn("!10.64.0.1", hotel_rules)
+            self.assertIn("!100.64.0.0/26", hotel_rules)
+            ok_hotel, msg_hotel = syntax_check_pf(hotel_rules)
+            self.assertTrue(ok_hotel, msg=f"pfctl -nf rejected hotel ruleset: {msg_hotel}")
+
+        # Also validate live host Mullvad relays.json (5,000+ endpoints) if installed on this machine
+        live_hotel = render_pf_ruleset(
+            iface="en0",
+            profile="hotel",
+            out_tcp=[53, 443],
+            out_udp=[53, 123],
+            dns_servers=["10.64.0.1", "100.64.0.0/26"],
+        )
+        ok_live, msg_live = syntax_check_pf(live_hotel)
+        self.assertTrue(ok_live, msg=f"pfctl -nf rejected live 5k-IP hotel ruleset: {msg_live}")
+
+        # Verify DHCP TunnelVision (Option 121) & WPAD (Option 252) anomaly detector
+        poisoned_dhcp = (
+            "yiaddr = 172.20.10.5\n"
+            "server_identifier (ip): 172.20.10.1\n"
+            "router (ip_mult): {172.20.10.1}\n"
+            "classless_static_route (raw): 0x0100ac140a01\n"
+            "auto_proxy_config (string): http://172.20.10.1/wpad.dat\n"
+        )
+        anom = inspect_dhcp_anomalies("en0", raw_packet=poisoned_dhcp)
+        self.assertEqual(
+            anom["anomalies"],
+            [
+                "TUNNELVISION_DHCP_OPTION_121_CLASSLESS_STATIC_ROUTE",
+                "WPAD_DHCP_OPTION_252_AUTO_PROXY",
+            ],
+        )
 
 
 class TestMacOSXPCServiceCatalog(unittest.TestCase):

@@ -42,18 +42,18 @@ sudo ./defsec/macos/shriek_macos_lockdown.sh pf-confirm
 
 *Need inbound SSH (`22`) temporarily?* Pass `--in-tcp 22`. *Need total airgap during volatile evidence examination?* Run `sudo ./defsec/macos/shriek_macos_lockdown.sh pf-panic`. *Watch dropped packets live:* `sudo tcpdump -n -e -ttt -i pflog0`.
 
-### Hostile Public / Hotel Network Mode (`travel-on` / `travel-captive` / `travel-off`)
+### Worst-Case Hotel Switch (`hotel-on` / `hotel-captive` / `hotel-off`)
 
-When wired Ethernet is unavailable and you must join an untrusted hotel, airport, or conference network:
+When wired Ethernet is unavailable and you must join a hostile hotel, airport, or conference network:
 
 ```bash
-sudo ./defsec/macos/shriek_macos_lockdown.sh travel-on
+sudo ./defsec/macos/shriek_macos_lockdown.sh hotel-on
 ```
 
-- Arms `--profile hostile-wifi` on `en0` **before** powering on the Wi-Fi radio (zero pre-join exposure), while keeping `--iface auto` (`prefer_wired=True`) so plugging in any USB-C/Thunderbolt Ethernet adapter (`en3`, `en4`, `en5`, `en7`, `en8`, ...) still automatically takes priority within ~2s.
-- Enforces bidirectional `<shriek_hostile_lan>` L3 isolation (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10` blocked both in and out), drops all inbound ICMP, sets anti-MITM kernel sysctls (`accept_rtadv=0`, `drop_redirect=1`, `ip.redirect=0`, `tcp.blackhole=2`, `udp.blackhole=1`), and restricts outer `$wan_if` strictly to `UDP { 443, 51820 }` + root-only (`user root`) `TCP 443` for Mullvad WireGuard/QUIC/UDP-over-TCP.
-- If a hotel captive portal blocks initial tunnel establishment, open a self-expiring 90-second login window (`sudo ./defsec/macos/shriek_macos_lockdown.sh travel-captive 90`), authenticate in a disposable browser profile, and let it auto-relock + flush states (or re-run `travel-on` immediately).
-- When finished traveling, run `sudo ./defsec/macos/shriek_macos_lockdown.sh travel-off` to power off `en0` and return strictly to `--iface auto-wired --profile mullvad`.
+- **Zero Pre-Join Exposure & Automatic Wired Preemption (`--iface auto`)**: Arms `--profile hotel` on `en0` **before** powering on the Wi-Fi radio, while keeping `prefer_wired=True` so plugging in any USB-C/Thunderbolt Ethernet adapter (`en3`, `en4`, `en5`, `en7`, `en8`, ...) immediately preempts Wi-Fi within ~2s.
+- **Offline Mullvad Radix IP Pinning (`0` `to any` WAN rules)**: Compiles Mullvad's local `relays.json` into three kernel `pf` radix tables (`<shriek_wg_peers>`, `<shriek_quic_peers>`, and root-only `<shriek_tcp_peers>`). Eliminates both **TunnelVision (`CVE-2024-3661` DHCP Option 121 route injection)** and **QUIC (`UDP 443`) connection-migration leaks** during 802.11 deauth flaps. Pass `--relay-country au` (or `ch,se`) to narrow WAN tables strictly to chosen countries.
+- **Total Bidirectional LAN + Inner-Tunnel Isolation**: Blocks `<shriek_hostile_lan>` (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`) both in and out on WAN, blocks `<shriek_inner_bogon>` lateral/SSRF traffic inside `utun`, enforces 14 anti-MITM kernel sysctls (`accept_rtadv=0`, `ip.redirect=0`, `ip6.redirect=0`, `icmp_may_rst=0`, `drop_synfin=1`, `tcp.blackhole=2`, `udp.blackhole=1`), disables WPAD/PAC + Bluetooth + dark-wake, and syncs `mullvad-daemon` CLI settings (`lockdown-mode`, `ipv4`, `ipv6 off`, `quantum-resistant`, `anti-censorship auto`, `dns` blockers).
+- **Captive Portals & Disengage**: Run `sudo ./defsec/macos/shriek_macos_lockdown.sh hotel-captive 90` for a self-expiring 90s portal login window (auto-relocks + flushes states). Run `sudo ./defsec/macos/shriek_macos_lockdown.sh hotel-off --forget-ssid "Hotel_SSID"` to purge the SSID, power off `en0`, flush PF states, and return strictly to `--iface auto-wired` (holding in total airgap if unplugged until Ethernet is connected).
 
 ---
 
