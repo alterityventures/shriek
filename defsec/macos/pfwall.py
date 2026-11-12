@@ -266,8 +266,9 @@ def render_pf_ruleset(
         "# --- Bogon / Multicast / Broadcast Table ---",
         "table <shriek_bogon_mcast> const { " + ", ".join(MARTIANS) + " }",
         "",
-        "# --- Default Policy: DENY & LOG EVERYTHING (In + Out, All Interfaces) ---",
+        "# --- Default Policy: DENY & LOG EVERYTHING (Stealth Drop In, Fast-Reject Out) ---",
         "block drop log all",
+        "block return out log on $wan_if all",
         "",
     ]
 
@@ -289,6 +290,16 @@ def render_pf_ruleset(
             ]
         )
 
+    if allow_dhcp:
+        lines.extend(
+            [
+                "# --- DHCPv4 Lease Acquisition & Renewal on Active Interface (Before Broadcast Drop) ---",
+                "pass out quick on $wan_if inet proto udp from any port 68 to any port 67 keep state",
+                "pass in quick on $wan_if inet proto udp from any port 67 to any port 68 keep state",
+                "",
+            ]
+        )
+
     lines.extend(
         [
             "# --- Anti-Spoofing & Multicast/Broadcast Noise Silence (mDNS/SSDP/NetBIOS/Rapport) ---",
@@ -299,16 +310,6 @@ def render_pf_ruleset(
     if not allow_lan_rfc1918_in and not in_tcp and not in_udp:
         lines.append("block drop in log quick on $wan_if from <shriek_bogon_mcast> to any")
     lines.append("")
-
-    if allow_dhcp:
-        lines.extend(
-            [
-                "# --- DHCPv4 Lease Acquisition & Renewal on Active Interface ---",
-                "pass out quick on $wan_if inet proto udp from any port 68 to any port 67 keep state",
-                "pass in quick on $wan_if inet proto udp from any port 67 to any port 68 keep state",
-                "",
-            ]
-        )
 
     if dns_servers and (pinned_dns_udp or pinned_dns_tcp):
         lines.append(
