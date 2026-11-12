@@ -380,6 +380,7 @@ def _is_valid_ipv4(addr: str) -> bool:
 def load_mullvad_relay_tables(
     relays_json_path: Path | None = None,
     relay_country: str = "",
+    include_daita_entries: bool = False,
 ) -> dict[str, Any]:
     """Load offline Mullvad `relays.json` into exact IPv4 radix sets for zero-leak WAN pinning."""
     chosen: Path | None = None
@@ -440,11 +441,9 @@ def load_mullvad_relay_tables(
     wg_v4: set[str] = set()
     quic_v4: set[str] = set()
     ss_v4: set[str] = set()
-    for relay in wg_section.get("relays") or []:
-        if not relay.get("active", True):
-            continue
-        if not _loc_matches(str(relay.get("location", ""))):
-            continue
+    matched_has_daita = False
+
+    def _collect_relay(relay: dict[str, Any]) -> None:
         ip_in = str(relay.get("ipv4_addr_in") or "").strip()
         if _is_valid_ipv4(ip_in):
             wg_v4.add(ip_in)
@@ -457,10 +456,24 @@ def load_mullvad_relay_tables(
             if _is_valid_ipv4(str(q_ip)):
                 quic_v4.add(str(q_ip))
 
+    active_relays = [r for r in (wg_section.get("relays") or []) if r.get("active", True)]
+    for relay in active_relays:
+        if not _loc_matches(str(relay.get("location", ""))):
+            continue
+        if relay.get("daita"):
+            matched_has_daita = True
+        _collect_relay(relay)
+
     if loc_prefixes and not wg_v4:
         raise ValueError(
             f"No active Mullvad WireGuard relays matched --relay-country={relay_country!r}"
         )
+
+    # If the chosen exit country has zero native DAITA servers (e.g. 'au'), include DAITA entry hops when requested
+    if loc_prefixes and include_daita_entries and not matched_has_daita:
+        for relay in active_relays:
+            if relay.get("daita"):
+                _collect_relay(relay)
 
     br_v4: set[str] = set()
     for br in (data.get("bridge") or {}).get("relays") or []:
@@ -565,11 +578,16 @@ def render_pf_ruleset(
             else ([443] if (is_mullvad and not vpn_peers) else [])
         )
     )
-    hotel_tables = (
-        load_mullvad_relay_tables(relays_json_path=relays_json_path, relay_country=relay_country)
-        if (is_hotel and not vpn_peers)
-        else None
-    )
+    hotel_tables: dict[str, Any] | None = None
+    if profile in ("hotel", "mullvad") and not vpn_peers:
+        candidate_tables = load_mullvad_relay_tables(
+            relays_json_path=relays_json_path,
+            relay_country=relay_country,
+        )
+        # In 'hotel' profile always enforce radix tables (even bootstrap-only fail-closed);
+        # in 'mullvad' profile use radix tables whenever local relays.json is present (unlocking full WG UDP port_ranges).
+        if is_hotel or candidate_tables["source"] != "bootstrap-only":
+            hotel_tables = candidate_tables
 
     blocked_ifaces: list[str] = []
     for cand in DEFAULT_TUNNEL_AND_MESH_IFACES:
@@ -1416,6 +1434,29 @@ def activate_hotel_lockdown(
         profile="hotel",
         relay_country=relay_country,
     )
+    if enable_daita and relay_country:
+        # Ensure DAITA entry hops are included when exit country lacks native DAITA servers
+        daita_tables = load_mullvad_relay_tables(
+            relay_country=relay_country,
+            include_daita_entries=True,
+        )
+        if daita_tables["wg_peers"]:
+            ruleset = render_pf_ruleset(
+                iface=iface,
+                out_tcp=eff_out_tcp,
+                out_udp=eff_out_udp,
+                in_tcp=[],
+                in_udp=[],
+                dns_servers=eff_dns,
+                allow_dhcp=True,
+                allow_icmp_out=False,
+                allow_ipv6=False,
+                allow_utun=False,
+                allow_awdl=False,
+                profile="hotel",
+                vpn_peers=None,
+                relay_country="",
+            )
     meta = {
         "iface_mode": "auto",
         "resolved_iface": iface,
@@ -1576,6 +1617,12 @@ def get_status() -> dict[str, Any]:
     info_proc = subprocess.run([pfctl, "-s", "info"], capture_output=True, text=True, check=False)
     rules_proc = subprocess.run([pfctl, "-s", "rules"], capture_output=True, text=True, check=False)
     dhcp_report = inspect_dhcp_anomalies(iface) if iface else None
+    saved_policy: Any = None
+    if ETC_SHRIEK_PF_STATE.exists():
+        try:
+            saved_policy = json.loads(ETC_SHRIEK_PF_STATE.read_text(encoding="utf-8"))
+        except PermissionError:
+            saved_policy = "PERMISSION_DENIED_RUN_WITH_SUDO"
     return {
         "utc_iso": utc_now_iso(),
         "detected_physical_uplink": iface,
@@ -1583,9 +1630,7 @@ def get_status() -> dict[str, Any]:
         "dhcp_inspection": dhcp_report,
         "deadman_armed": DEADMAN_PID_FILE.is_file(),
         "captive_window_active": CAPTIVE_UNTIL_FILE.is_file(),
-        "saved_policy": json.loads(ETC_SHRIEK_PF_STATE.read_text(encoding="utf-8"))
-        if ETC_SHRIEK_PF_STATE.is_file()
-        else None,
+        "saved_policy": saved_policy,
         "pf_info_head": "\n".join(info_proc.stdout.splitlines()[:8]),
         "active_rules": rules_proc.stdout.strip(),
         "pf_permission_note": info_proc.stderr.strip() if info_proc.returncode != 0 else None,

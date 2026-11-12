@@ -156,13 +156,14 @@ class TestMacOSPFWall(unittest.TestCase):
         ok_pinned, msg_pinned = syntax_check_pf(pinned)
         self.assertTrue(ok_pinned, msg=f"pfctl -nf rejected pinned Mullvad ruleset: {msg_pinned}")
 
-        # 2. Unpinned Mullvad profile (allows WG UDP 51820 + root-only API/WG-over-TCP 443 on WAN, forces DNS/SSH/NTP inside utun)
+        # 2. Auto-radix Mullvad profile (uses offline relays.json when present; falls back cleanly when absent)
         unpinned = render_pf_ruleset(
             iface="en8",
             profile="mullvad",
             out_tcp=[22, 53, 443],
             out_udp=[53, 123],
             dns_servers=["10.64.0.1"],
+            relays_json_path=Path("/nonexistent/relays.json"),
         )
         self.assertIn('wan_if = "en8"', unpinned)
         self.assertIn(
