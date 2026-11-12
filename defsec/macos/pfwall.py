@@ -570,6 +570,15 @@ def render_pf_ruleset(
             ]
         )
 
+    if is_mullvad:
+        lines.extend(
+            [
+                "# --- Mullvad talpid-core / pfctl-rs Anchor Slot (Evaluated After Shriek quick Rules) ---",
+                'anchor "mullvad"',
+                "",
+            ]
+        )
+
     return "\n".join(lines) + "\n"
 
 
