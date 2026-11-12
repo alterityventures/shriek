@@ -14,8 +14,13 @@ kernel packet filter:
   - IPv6 killed unconditionally (`block drop quick inet6 all`) unless `--allow-ipv6`
     is passed, sealing link-local `fe80::%utun*` default-route leaks.
   - Only ports explicitly requested by flag (`--out-tcp`, `--out-udp`, `--in-tcp`,
-    `--in-udp`, plus DHCP lease renewal unless `--no-dhcp`) are opened on the active
-    default-route interface (`--iface auto` or explicit interface e.g. `en7`).
+    `--in-udp`, plus DHCP lease renewal unless `--no-dhcp`) are opened on the dynamically
+    resolved physical Ethernet uplink (`--iface auto-wired` or `--iface auto`), which
+    automatically tracks USB-C/Thunderbolt port changes (`en3`, `en4`, `en5`, `en7`, `en8`, ...)
+    via `SystemConfiguration` `WatchPaths` without ever mistaking a VPN `utun*` for WAN.
+  - Supports `--profile mullvad` for an OpenBSD-style kernel WireGuard kill-switch:
+    physical `$wan_if` is locked strictly to DHCPv4 + Mullvad WireGuard transport while
+    inner traffic is filtered statefully across `utun0..utun15`.
   - 60-second deadman auto-rollback on `apply` prevents accidental network lockout.
 """
 from __future__ import annotations
@@ -39,29 +44,40 @@ IPV4_CIDR_RE = re.compile(
     r"^(?:\d{1,3}\.){3}\d{1,3}(?:/(?:[0-9]|[12][0-9]|3[0-2]))?$"
 )
 
-DEFAULT_TUNNEL_AND_MESH_IFACES = (
+UTUN_IFACES = tuple(f"utun{i}" for i in range(16))
+
+MESH_AND_LEGACY_TUNNEL_IFACES = (
     "awdl0",
     "llw0",
     "ap1",
     "gif0",
     "stf0",
     "bridge0",
-    "utun0",
-    "utun1",
-    "utun2",
-    "utun3",
-    "utun4",
-    "utun5",
-    "utun6",
-    "utun7",
-    "utun8",
-    "utun9",
-    "utun10",
-    "utun11",
-    "utun12",
-    "utun13",
-    "utun14",
-    "utun15",
+)
+
+DEFAULT_TUNNEL_AND_MESH_IFACES = MESH_AND_LEGACY_TUNNEL_IFACES + UTUN_IFACES
+
+VIRTUAL_IFACE_PREFIXES = (
+    "lo",
+    "utun",
+    "ipsec",
+    "ppp",
+    "tun",
+    "tap",
+    "gif",
+    "stf",
+    "awdl",
+    "llw",
+    "ap",
+    "bridge",
+    "vlan",
+    "feth",
+    "vmnet",
+    "vmenet",
+    "anpi",
+    "pktap",
+    "pflog",
+    "xhc",
 )
 
 MARTIANS = (
@@ -136,46 +152,156 @@ def parse_ip_list(raw: str | None) -> list[str]:
     return ips
 
 
-def detect_default_route_iface() -> str | None:
-    """Detect the active IPv4 default-route interface via `route` or `netstat -rn` fallback."""
-    route_bin = shutil.which("route") or "/sbin/route"
-    try:
-        proc = subprocess.run(
-            [route_bin, "-n", "get", "default"],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            check=False,
-        )
-        if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
-                line = line.strip()
-                if line.startswith("interface:"):
-                    iface = line.split(":", 1)[1].strip()
-                    if IFACE_RE.match(iface):
-                        return iface
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+def is_virtual_or_tunnel_iface(iface: str) -> bool:
+    low = iface.strip().lower()
+    return any(low.startswith(prefix) for prefix in VIRTUAL_IFACE_PREFIXES)
 
-    netstat_bin = shutil.which("netstat") or "/usr/sbin/netstat"
-    try:
-        proc = subprocess.run(
-            [netstat_bin, "-rn", "-f", "inet"],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            check=False,
-        )
-        if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
-                parts = line.split()
-                if len(parts) >= 4 and parts[0] == "default":
-                    cand = parts[3].strip()
-                    if IFACE_RE.match(cand):
-                        return cand
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    return None
+
+def discover_wifi_ifaces(hwports_output: str | None = None) -> set[str]:
+    """Identify Wi-Fi `en*` device names via `networksetup -listallhardwareports`."""
+    raw = hwports_output
+    if raw is None:
+        ns_bin = shutil.which("networksetup") or "/usr/sbin/networksetup"
+        try:
+            proc = subprocess.run(
+                [ns_bin, "-listallhardwareports"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                raw = proc.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            raw = None
+
+    if not raw:
+        return set()
+
+    wifi_devs: set[str] = set()
+    is_wifi_block = False
+    for line in raw.splitlines():
+        s = line.strip()
+        if s.startswith("Hardware Port:"):
+            port_name = s.split(":", 1)[1].strip().lower()
+            is_wifi_block = ("wi-fi" in port_name) or ("airport" in port_name)
+        elif s.startswith("Device:") and is_wifi_block:
+            dev = s.split(":", 1)[1].strip()
+            if IFACE_RE.match(dev):
+                wifi_devs.add(dev)
+            is_wifi_block = False
+    return wifi_devs
+
+
+def detect_default_route_iface(
+    prefer_wired: bool = True,
+    allow_wifi: bool = True,
+    *,
+    route_output: str | None = None,
+    netstat_output: str | None = None,
+    scutil_output: str | None = None,
+    hwports_output: str | None = None,
+) -> str | None:
+    """Resolve the active physical uplink `enX` regardless of USB-C/Thunderbolt port index.
+
+    Critically ignores `utun*`, `awdl*`, `llw*`, `bridge*`, etc., so that when a VPN
+    (such as Mullvad WireGuard) owns the unscoped default route via `utunX`, we still
+    resolve the underlying physical Ethernet adapter (`en3`, `en4`, `en5`, `en7`, `en8`, ...)
+    from macOS's interface-scoped default routes (`netstat -rn -f inet`) and `scutil --nwi`.
+    """
+    candidates: list[str] = []
+
+    def _add_cand(cand: str) -> None:
+        c = cand.strip()
+        if IFACE_RE.match(c) and not is_virtual_or_tunnel_iface(c) and c not in candidates:
+            candidates.append(c)
+
+    if route_output is None:
+        route_bin = shutil.which("route") or "/sbin/route"
+        try:
+            proc = subprocess.run(
+                [route_bin, "-n", "get", "default"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                route_output = proc.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            route_output = ""
+    for line in (route_output or "").splitlines():
+        line = line.strip()
+        if line.startswith("interface:"):
+            _add_cand(line.split(":", 1)[1])
+
+    if netstat_output is None:
+        netstat_bin = shutil.which("netstat") or "/usr/sbin/netstat"
+        try:
+            proc = subprocess.run(
+                [netstat_bin, "-rn", "-f", "inet"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                netstat_output = proc.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            netstat_output = ""
+    for line in (netstat_output or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[0] == "default":
+            _add_cand(parts[3])
+
+    if scutil_output is None:
+        scutil_bin = shutil.which("scutil") or "/usr/sbin/scutil"
+        try:
+            proc = subprocess.run(
+                [scutil_bin, "--nwi"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                scutil_output = proc.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            scutil_output = ""
+    in_ipv4_section = False
+    for line in (scutil_output or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("IPv4 network interface information"):
+            in_ipv4_section = True
+            continue
+        if stripped.startswith("IPv6 network interface information"):
+            in_ipv4_section = False
+            continue
+        if in_ipv4_section and ": flags" in stripped:
+            _add_cand(stripped.split(":", 1)[0])
+
+    if not candidates:
+        return None
+
+    wifi_ifaces = discover_wifi_ifaces(hwports_output=hwports_output)
+    filtered = [c for c in candidates if allow_wifi or (c not in wifi_ifaces)]
+    if not filtered:
+        return None
+
+    if prefer_wired:
+        for cand in filtered:
+            if cand not in wifi_ifaces:
+                return cand
+    return filtered[0]
+
+
+def resolve_iface_mode(iface_mode: str) -> str | None:
+    mode = iface_mode.strip()
+    if mode == "auto-wired":
+        return detect_default_route_iface(prefer_wired=True, allow_wifi=False)
+    if mode == "auto":
+        return detect_default_route_iface(prefer_wired=True, allow_wifi=True)
+    return validate_iface(mode)
 
 
 def validate_iface(iface: str) -> str:
@@ -187,7 +313,7 @@ def validate_iface(iface: str) -> str:
     return iface
 
 
-def _fmt_pf_set(items: list[str] | list[int]) -> str:
+def _fmt_pf_set(items: list[str] | list[int] | tuple[str, ...]) -> str:
     strs = [str(x) for x in items]
     if len(strs) == 1:
         return strs[0]
@@ -207,20 +333,37 @@ def render_pf_ruleset(
     allow_ipv6: bool = False,
     allow_utun: bool = False,
     allow_awdl: bool = False,
+    profile: str = "direct",
+    vpn_peers: list[str] | None = None,
+    vpn_udp_ports: list[int] | None = None,
+    vpn_tcp_ports: list[int] | None = None,
 ) -> str:
     """Render a standalone default-deny Darwin/OpenBSD `pf.conf` with zero Apple bypass anchors."""
     iface = validate_iface(iface)
+    if profile not in ("direct", "mullvad"):
+        raise ValueError(f"Unsupported PF profile {profile!r}; expected 'direct' or 'mullvad'")
+    is_mullvad = profile == "mullvad"
+
     in_tcp = sorted(set(in_tcp or []))
     in_udp = sorted(set(in_udp or []))
     out_tcp = sorted(set(out_tcp))
     out_udp = sorted(set(out_udp))
     dns_servers = list(dns_servers or [])
+    vpn_peers = list(vpn_peers or [])
+    vpn_udp = sorted(set(vpn_udp_ports if vpn_udp_ports is not None else ([51820] if is_mullvad else [])))
+    vpn_tcp = sorted(
+        set(
+            vpn_tcp_ports
+            if vpn_tcp_ports is not None
+            else ([443] if (is_mullvad and not vpn_peers) else [])
+        )
+    )
 
     blocked_ifaces: list[str] = []
     for cand in DEFAULT_TUNNEL_AND_MESH_IFACES:
         if cand == iface:
             continue
-        if allow_utun and cand.startswith("utun"):
+        if (allow_utun or is_mullvad) and cand.startswith("utun"):
             continue
         if allow_awdl and cand in ("awdl0", "llw0", "ap1"):
             continue
@@ -242,14 +385,15 @@ def render_pf_ruleset(
     lines: list[str] = [
         "# ============================================================================",
         "# Shriek Default-Deny Kernel PF Ruleset (Standalone — Zero Vendor Anchors)",
-        f"# Active Egress Interface : {iface}",
-        f"# Outbound TCP Allowed    : {out_tcp or 'NONE'}",
-        f"# Outbound UDP Allowed    : {out_udp or 'NONE'}",
+        f"# Profile                 : {profile}",
+        f"# Active Physical WAN     : {iface} (re-anchored dynamically on port/adapter change)",
+        f"# Outbound TCP Allowed    : {out_tcp or 'NONE'} ({'inside utun' if is_mullvad else 'on WAN'})",
+        f"# Outbound UDP Allowed    : {out_udp or 'NONE'} ({'inside utun' if is_mullvad else 'on WAN'})",
         f"# Inbound TCP Allowed     : {in_tcp or 'NONE'}",
         f"# Inbound UDP Allowed     : {in_udp or 'NONE'}",
         f"# Pinned DNS Resolvers    : {dns_servers or 'ANY (via port 53 flag)'}",
         f"# IPv6 Permitted          : {allow_ipv6}",
-        f"# Tunnel/AWDL Blocked     : {not (allow_utun or allow_awdl)}",
+        f"# AWDL/Mesh Blocked       : {not allow_awdl}",
         "# ============================================================================",
         "",
         f'wan_if = "{iface}"',
@@ -269,8 +413,11 @@ def render_pf_ruleset(
         "# --- Default Policy: DENY & LOG EVERYTHING (Stealth Drop In, Fast-Reject Out) ---",
         "block drop log all",
         "block return out log on $wan_if all",
-        "",
     ]
+    if is_mullvad:
+        lines.append(f"block return out log on {_fmt_pf_set(UTUN_IFACES)} all")
+        lines.append(f"block drop in log on {_fmt_pf_set(UTUN_IFACES)} all")
+    lines.append("")
 
     if not allow_ipv6:
         lines.extend(
@@ -284,7 +431,7 @@ def render_pf_ruleset(
     if blocked_ifaces:
         lines.extend(
             [
-                "# --- Hard-Kill Peer-to-Peer Mesh (AWDL/LLW) & VPN/IDS utun Interfaces ---",
+                "# --- Hard-Kill Peer-to-Peer Mesh (AWDL/LLW) & Unapproved Tunnel Interfaces ---",
                 f"block drop log quick on {_fmt_pf_set(blocked_ifaces)} all",
                 "",
             ]
@@ -293,7 +440,7 @@ def render_pf_ruleset(
     if allow_dhcp:
         lines.extend(
             [
-                "# --- DHCPv4 Lease Acquisition & Renewal on Active Interface (Before Broadcast Drop) ---",
+                "# --- DHCPv4 Lease Acquisition & Renewal on Active Physical Interface (Before Broadcast Drop) ---",
                 "pass out quick on $wan_if inet proto udp from any port 68 to any port 67 keep state",
                 "pass in quick on $wan_if inet proto udp from any port 67 to any port 68 keep state",
                 "",
@@ -311,46 +458,99 @@ def render_pf_ruleset(
         lines.append("block drop in log quick on $wan_if from <shriek_bogon_mcast> to any")
     lines.append("")
 
-    if dns_servers and (pinned_dns_udp or pinned_dns_tcp):
-        lines.append(
-            "table <shriek_dns> const { " + ", ".join(dns_servers) + " }"
-        )
-        if pinned_dns_udp:
+    if is_mullvad:
+        # OpenBSD-style WireGuard kill-switch: physical $wan_if ONLY passes outer VPN transport
+        lines.append("# --- OpenBSD Kill-Switch: Physical WAN Locked Exclusively to Mullvad Transport ---")
+        peer_target = "any"
+        if vpn_peers:
+            lines.append("table <shriek_vpn_peers> const { " + ", ".join(vpn_peers) + " }")
+            peer_target = "<shriek_vpn_peers>"
+        if vpn_udp:
             lines.append(
-                "pass out quick on $wan_if inet proto udp from ($wan_if) to <shriek_dns> port 53 keep state"
+                f"pass out quick on $wan_if inet proto udp from ($wan_if) to {peer_target} port {_fmt_pf_set(vpn_udp)} keep state"
             )
-        if pinned_dns_tcp:
+        if vpn_tcp:
             lines.append(
-                "pass out quick on $wan_if inet proto tcp from ($wan_if) to <shriek_dns> port 53 flags any keep state"
+                f"pass out quick on $wan_if inet proto tcp from ($wan_if) to {peer_target} port {_fmt_pf_set(vpn_tcp)} flags any keep state"
             )
         lines.append("")
 
-    if gen_out_udp:
-        lines.extend(
-            [
-                "# --- Explicitly Permitted Outbound UDP Ports ---",
-                f"pass out quick on $wan_if inet proto udp from ($wan_if) to any port {_fmt_pf_set(gen_out_udp)} keep state",
-                "",
-            ]
-        )
+        utun_set = _fmt_pf_set(UTUN_IFACES)
+        lines.append("# --- Inner Mullvad Tunnel Egress Policy (utun0..utun15) ---")
+        if dns_servers and (pinned_dns_udp or pinned_dns_tcp):
+            lines.append("table <shriek_dns> const { " + ", ".join(dns_servers) + " }")
+            if pinned_dns_udp:
+                lines.append(
+                    f"pass out quick on {utun_set} inet proto udp from any to <shriek_dns> port 53 keep state"
+                )
+            if pinned_dns_tcp:
+                lines.append(
+                    f"pass out quick on {utun_set} inet proto tcp from any to <shriek_dns> port 53 flags any keep state"
+                )
+            lines.append("")
 
-    if gen_out_tcp:
-        lines.extend(
-            [
-                "# --- Explicitly Permitted Outbound TCP Ports (flags any picks up live :443 streams cleanly) ---",
-                f"pass out quick on $wan_if inet proto tcp from ($wan_if) to any port {_fmt_pf_set(gen_out_tcp)} flags any keep state",
-                "",
-            ]
-        )
+        if gen_out_udp:
+            lines.extend(
+                [
+                    f"pass out quick on {utun_set} inet proto udp from any to any port {_fmt_pf_set(gen_out_udp)} keep state",
+                    "",
+                ]
+            )
+        if gen_out_tcp:
+            lines.extend(
+                [
+                    f"pass out quick on {utun_set} inet proto tcp from any to any port {_fmt_pf_set(gen_out_tcp)} flags any keep state",
+                    "",
+                ]
+            )
+        if allow_icmp_out:
+            lines.extend(
+                [
+                    f"pass out quick on {utun_set} inet proto icmp all icmp-type echoreq keep state",
+                    "",
+                ]
+            )
+    else:
+        if dns_servers and (pinned_dns_udp or pinned_dns_tcp):
+            lines.append(
+                "table <shriek_dns> const { " + ", ".join(dns_servers) + " }"
+            )
+            if pinned_dns_udp:
+                lines.append(
+                    "pass out quick on $wan_if inet proto udp from ($wan_if) to <shriek_dns> port 53 keep state"
+                )
+            if pinned_dns_tcp:
+                lines.append(
+                    "pass out quick on $wan_if inet proto tcp from ($wan_if) to <shriek_dns> port 53 flags any keep state"
+                )
+            lines.append("")
 
-    if allow_icmp_out:
-        lines.extend(
-            [
-                "# --- Outbound ICMP Echo Request Only (Inbound Unsolicited Ping Dropped) ---",
-                "pass out quick on $wan_if inet proto icmp all icmp-type echoreq keep state",
-                "",
-            ]
-        )
+        if gen_out_udp:
+            lines.extend(
+                [
+                    "# --- Explicitly Permitted Outbound UDP Ports ---",
+                    f"pass out quick on $wan_if inet proto udp from ($wan_if) to any port {_fmt_pf_set(gen_out_udp)} keep state",
+                    "",
+                ]
+            )
+
+        if gen_out_tcp:
+            lines.extend(
+                [
+                    "# --- Explicitly Permitted Outbound TCP Ports (flags any picks up live :443 streams cleanly) ---",
+                    f"pass out quick on $wan_if inet proto tcp from ($wan_if) to any port {_fmt_pf_set(gen_out_tcp)} flags any keep state",
+                    "",
+                ]
+            )
+
+        if allow_icmp_out:
+            lines.extend(
+                [
+                    "# --- Outbound ICMP Echo Request Only (Inbound Unsolicited Ping Dropped) ---",
+                    "pass out quick on $wan_if inet proto icmp all icmp-type echoreq keep state",
+                    "",
+                ]
+            )
 
     if in_tcp:
         lines.extend(
@@ -517,26 +717,21 @@ def apply_ruleset(
 
 
 def ensure_boot_policy() -> dict[str, Any]:
-    """Idempotent LaunchDaemon entrypoint: re-anchors PF if interface changed or PF is disabled."""
+    """Idempotent LaunchDaemon entrypoint: re-anchors PF immediately if physical `enX` changed or PF drifted."""
     _require_root()
     if not ETC_SHRIEK_PF_STATE.is_file():
         return {"status": "NO_POLICY_FILE"}
 
     meta = json.loads(ETC_SHRIEK_PF_STATE.read_text(encoding="utf-8"))
     iface_cfg = meta.get("iface_mode", "auto")
-    iface = detect_default_route_iface() if iface_cfg == "auto" else iface_cfg
+    iface = resolve_iface_mode(iface_cfg)
     if not iface:
-        # No active route yet (e.g. cable unplugged at boot) -> enforce strict panic drop until route appears
+        # No active physical route yet (e.g. Ethernet unplugged) -> enforce fail-closed panic drop until link appears
         panic_txt = render_panic_ruleset()
         ETC_SHRIEK_PF_CONF.write_text(panic_txt, encoding="utf-8")
         subprocess.run(["/sbin/pfctl", "-f", str(ETC_SHRIEK_PF_CONF)], capture_output=True, check=False)
         subprocess.run(["/sbin/pfctl", "-e"], capture_output=True, check=False)
-        return {"status": "NO_ROUTE_PANIC_HOLD"}
-
-    info = subprocess.run(["/sbin/pfctl", "-s", "info"], capture_output=True, text=True, check=False).stdout
-    rules = subprocess.run(["/sbin/pfctl", "-s", "rules"], capture_output=True, text=True, check=False).stdout
-    if "Status: Enabled" in info and f"on {iface} " in rules:
-        return {"status": "ALREADY_ENFORCED", "iface": iface}
+        return {"status": "NO_ROUTE_PANIC_HOLD", "iface_mode": iface_cfg}
 
     ruleset = render_pf_ruleset(
         iface=iface,
@@ -551,13 +746,29 @@ def ensure_boot_policy() -> dict[str, Any]:
         allow_ipv6=bool(meta.get("allow_ipv6", False)),
         allow_utun=bool(meta.get("allow_utun", False)),
         allow_awdl=bool(meta.get("allow_awdl", False)),
+        profile=meta.get("profile", "direct"),
+        vpn_peers=meta.get("vpn_peers", []),
+        vpn_udp_ports=meta.get("vpn_udp_ports"),
+        vpn_tcp_ports=meta.get("vpn_tcp_ports"),
     )
+    expected_sha256 = hashlib.sha256(ruleset.encode("utf-8")).hexdigest()
+    disk_sha256 = (
+        hashlib.sha256(ETC_SHRIEK_PF_CONF.read_bytes()).hexdigest()
+        if ETC_SHRIEK_PF_CONF.is_file()
+        else ""
+    )
+
+    info = subprocess.run(["/sbin/pfctl", "-s", "info"], capture_output=True, text=True, check=False).stdout
+    rules = subprocess.run(["/sbin/pfctl", "-s", "rules"], capture_output=True, text=True, check=False).stdout
+    if "Status: Enabled" in info and f"on {iface} " in rules and disk_sha256 == expected_sha256:
+        return {"status": "ALREADY_ENFORCED", "iface": iface, "profile": meta.get("profile", "direct")}
+
     meta["resolved_iface"] = iface
     return apply_ruleset(ruleset, meta, confirm_within=0, flush_states=False)
 
 
 def install_launchdaemon() -> dict[str, Any]:
-    """Install a root:wheel-owned LaunchDaemon (`org.shriek.pfwall`) with zero user-path dependencies."""
+    """Install a root:wheel-owned LaunchDaemon (`org.shriek.pfwall`) with hotplug `WatchPaths`."""
     _require_root()
     INSTALLED_BIN_PATH.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(Path(__file__).resolve(), INSTALLED_BIN_PATH)
@@ -578,6 +789,13 @@ def install_launchdaemon() -> dict[str, Any]:
     </array>
     <key>RunAtLoad</key>
     <true/>
+    <key>ThrottleInterval</key>
+    <integer>2</integer>
+    <key>WatchPaths</key>
+    <array>
+        <string>/Library/Preferences/SystemConfiguration</string>
+        <string>/private/var/run/resolv.conf</string>
+    </array>
     <key>StartInterval</key>
     <integer>60</integer>
     <key>StandardErrorPath</key>
@@ -610,12 +828,14 @@ def install_launchdaemon() -> dict[str, Any]:
 
 def get_status() -> dict[str, Any]:
     iface = detect_default_route_iface()
+    wifi_ifaces = sorted(discover_wifi_ifaces())
     pfctl = shutil.which("pfctl") or "/sbin/pfctl"
     info_proc = subprocess.run([pfctl, "-s", "info"], capture_output=True, text=True, check=False)
     rules_proc = subprocess.run([pfctl, "-s", "rules"], capture_output=True, text=True, check=False)
     return {
         "utc_iso": utc_now_iso(),
-        "default_route_iface": iface,
+        "detected_physical_uplink": iface,
+        "wifi_ifaces": wifi_ifaces,
         "deadman_armed": DEADMAN_PID_FILE.is_file(),
         "saved_policy": json.loads(ETC_SHRIEK_PF_STATE.read_text(encoding="utf-8"))
         if ETC_SHRIEK_PF_STATE.is_file()
@@ -629,8 +849,32 @@ def get_status() -> dict[str, Any]:
 def _add_policy_flags(sub: argparse.ArgumentParser) -> None:
     sub.add_argument(
         "--iface",
-        default="auto",
-        help="Active egress interface (default: 'auto' via `route -n get default`, e.g. en7 or en0)",
+        default="auto-wired",
+        help=(
+            "Physical uplink mode: 'auto-wired' (default: any active wired Ethernet enX, never Wi-Fi/utun), "
+            "'auto' (prefer wired enX, fall back to Wi-Fi if enabled), or explicit enX"
+        ),
+    )
+    sub.add_argument(
+        "--profile",
+        choices=["direct", "mullvad"],
+        default="direct",
+        help="Firewall profile: 'direct' (WAN egress whitelist) or 'mullvad' (OpenBSD WireGuard kill-switch)",
+    )
+    sub.add_argument(
+        "--vpn-peers",
+        default="",
+        help="Mullvad profile: optional comma-separated WireGuard endpoint IPv4s/CIDRs to pin physical WAN to",
+    )
+    sub.add_argument(
+        "--vpn-udp-ports",
+        default="",
+        help="Mullvad profile: comma-separated outer WireGuard UDP ports on physical WAN (default: 51820)",
+    )
+    sub.add_argument(
+        "--vpn-tcp-ports",
+        default="",
+        help="Mullvad profile: comma-separated outer TCP ports on physical WAN (default: 443 when unpinned, none when --vpn-peers is set)",
     )
     sub.add_argument(
         "--out-tcp",
@@ -655,7 +899,7 @@ def _add_policy_flags(sub: argparse.ArgumentParser) -> None:
     sub.add_argument(
         "--dns-servers",
         default="",
-        help="Optional comma-separated DNS resolver IPv4s to pin port 53 to (e.g. '9.9.9.9,1.1.1.1')",
+        help="Optional comma-separated DNS resolver IPv4s to pin port 53 to (e.g. '10.64.0.1' on Mullvad or '9.9.9.9')",
     )
     sub.add_argument(
         "--no-dhcp",
@@ -675,7 +919,7 @@ def _add_policy_flags(sub: argparse.ArgumentParser) -> None:
     sub.add_argument(
         "--allow-utun",
         action="store_true",
-        help="Do not hard-block utun0..utun15 interfaces (blocked by default)",
+        help="Do not hard-block utun0..utun15 interfaces in 'direct' profile (blocked by default)",
     )
     sub.add_argument(
         "--allow-awdl",
@@ -685,16 +929,20 @@ def _add_policy_flags(sub: argparse.ArgumentParser) -> None:
 
 
 def _resolve_policy_from_args(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
-    iface = detect_default_route_iface() if args.iface == "auto" else args.iface
+    iface = resolve_iface_mode(args.iface)
     if not iface:
         raise RuntimeError(
-            "Could not auto-detect active default route interface; connect Ethernet/Wi-Fi or pass --iface <enX>"
+            f"Could not detect an active physical uplink for --iface={args.iface!r}; "
+            "plug in wired Ethernet (any USB-C/Thunderbolt port) or use --iface auto"
         )
     out_tcp = parse_port_list(args.out_tcp)
     out_udp = parse_port_list(args.out_udp)
     in_tcp = parse_port_list(args.in_tcp)
     in_udp = parse_port_list(args.in_udp)
     dns_servers = parse_ip_list(args.dns_servers)
+    vpn_peers = parse_ip_list(args.vpn_peers)
+    vpn_udp_ports = parse_port_list(args.vpn_udp_ports) if args.vpn_udp_ports.strip() else None
+    vpn_tcp_ports = parse_port_list(args.vpn_tcp_ports) if args.vpn_tcp_ports.strip() else None
 
     ruleset = render_pf_ruleset(
         iface=iface,
@@ -708,10 +956,18 @@ def _resolve_policy_from_args(args: argparse.Namespace) -> tuple[str, dict[str, 
         allow_ipv6=args.allow_ipv6,
         allow_utun=args.allow_utun,
         allow_awdl=args.allow_awdl,
+        profile=args.profile,
+        vpn_peers=vpn_peers,
+        vpn_udp_ports=vpn_udp_ports,
+        vpn_tcp_ports=vpn_tcp_ports,
     )
     meta = {
         "iface_mode": args.iface,
         "resolved_iface": iface,
+        "profile": args.profile,
+        "vpn_peers": vpn_peers,
+        "vpn_udp_ports": vpn_udp_ports,
+        "vpn_tcp_ports": vpn_tcp_ports,
         "out_tcp": out_tcp,
         "out_udp": out_udp,
         "in_tcp": in_tcp,

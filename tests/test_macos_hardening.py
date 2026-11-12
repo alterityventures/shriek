@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 
 from defsec.macos.pfwall import (
+    detect_default_route_iface,
+    discover_wifi_ifaces,
     parse_ip_list,
     parse_port_list,
     render_panic_ruleset,
@@ -76,6 +78,90 @@ class TestMacOSPFWall(unittest.TestCase):
         self.assertIn("pass in quick on $wan_if inet proto tcp from any to ($wan_if) port 22", ruleset)
         ok, detail = syntax_check_pf(ruleset)
         self.assertTrue(ok, msg=f"pfctl -nf rejected inbound-22 ruleset: {detail}")
+
+    def test_dynamic_physical_uplink_roaming_ignores_utun_and_wifi_when_wired_only(self) -> None:
+        hwports = (
+            "Hardware Port: Ethernet Adapter (en3)\nDevice: en3\n\n"
+            "Hardware Port: USB 10/100/1G/2.5G LAN\nDevice: en5\n\n"
+            "Hardware Port: Wi-Fi\nDevice: en0\n"
+        )
+        self.assertEqual(discover_wifi_ifaces(hwports_output=hwports), {"en0"})
+
+        # Mullvad VPN owns unscoped default route via utun4 while Ethernet dongle moved to en5:
+        route_vpn = "   route to: default\n  interface: utun4\n"
+        netstat_vpn = (
+            "Destination        Gateway            Flags               Netif Expire\n"
+            "0/1                10.64.0.1          UGScg               utun4\n"
+            "default            192.168.1.1        UGScIg                en5\n"
+            "default            192.168.1.1        UGScIg                en0\n"
+        )
+        scutil_vpn = (
+            "IPv4 network interface information\n"
+            "   utun4 : flags      : 0x5 (IPv4,DNS)\n"
+            "     en5 : flags      : 0x5 (IPv4,DNS)\n"
+            "IPv6 network interface information\n"
+        )
+        resolved = detect_default_route_iface(
+            prefer_wired=True,
+            allow_wifi=False,
+            route_output=route_vpn,
+            netstat_output=netstat_vpn,
+            scutil_output=scutil_vpn,
+            hwports_output=hwports,
+        )
+        self.assertEqual(resolved, "en5")
+
+        # If Ethernet cable is unplugged and only Wi-Fi en0 has link, allow_wifi=False fails closed (None):
+        only_wifi_netstat = (
+            "Destination        Gateway            Flags               Netif Expire\n"
+            "default            192.168.1.1        UGScg                 en0\n"
+        )
+        self.assertIsNone(
+            detect_default_route_iface(
+                prefer_wired=True,
+                allow_wifi=False,
+                route_output="interface: en0\n",
+                netstat_output=only_wifi_netstat,
+                scutil_output="",
+                hwports_output=hwports,
+            )
+        )
+
+    def test_mullvad_openbsd_killswitch_profiles_validate_with_pfctl(self) -> None:
+        # 1. Endpoint-pinned OpenBSD Mullvad WireGuard kill-switch on arbitrary physical port en5
+        pinned = render_pf_ruleset(
+            iface="en5",
+            profile="mullvad",
+            vpn_peers=["185.213.154.68", "146.70.201.2"],
+            vpn_udp_ports=[51820],
+            out_tcp=[22, 53, 443],
+            out_udp=[53, 123],
+            dns_servers=["10.64.0.1"],
+        )
+        self.assertIn('wan_if = "en5"', pinned)
+        self.assertIn("table <shriek_vpn_peers> const { 185.213.154.68, 146.70.201.2 }", pinned)
+        self.assertIn(
+            "pass out quick on $wan_if inet proto udp from ($wan_if) to <shriek_vpn_peers> port 51820 keep state",
+            pinned,
+        )
+        # Physical WAN must NOT pass general TCP 443 or plaintext DNS 53 when pinned!
+        self.assertNotIn("pass out quick on $wan_if inet proto tcp", pinned)
+        self.assertIn("table <shriek_dns> const { 10.64.0.1 }", pinned)
+        self.assertIn("awdl0", pinned)
+        ok_pinned, msg_pinned = syntax_check_pf(pinned)
+        self.assertTrue(ok_pinned, msg=f"pfctl -nf rejected pinned Mullvad ruleset: {msg_pinned}")
+
+        # 2. Unpinned Mullvad profile (allows WG UDP 51820 + API/WG-over-TCP 443 on WAN, forces DNS/SSH/NTP inside utun)
+        unpinned = render_pf_ruleset(
+            iface="en8",
+            profile="mullvad",
+            out_tcp=[22, 53, 443],
+            out_udp=[53, 123],
+            dns_servers=["10.64.0.1"],
+        )
+        self.assertIn('wan_if = "en8"', unpinned)
+        ok_unp, msg_unp = syntax_check_pf(unpinned)
+        self.assertTrue(ok_unp, msg=f"pfctl -nf rejected unpinned Mullvad ruleset: {msg_unp}")
 
 
 class TestMacOSXPCServiceCatalog(unittest.TestCase):

@@ -25,16 +25,16 @@ This suite neutralizes **both** immediately in kernel `pf` (`block drop log quic
 ./defsec/macos/shriek_macos_lockdown.sh audit
 
 # 2. Preview & syntax-check the standalone default-deny PF ruleset
-#    (Zero Apple com.apple/* bypass anchors; only outbound TCP 53,443,22 + UDP 53 + DHCP on wired en7)
-./defsec/macos/shriek_macos_lockdown.sh pf-render --out-tcp 53,443,22 --out-udp 53 --in-tcp none
-./defsec/macos/shriek_macos_lockdown.sh pf-check  --out-tcp 53,443,22 --out-udp 53 --in-tcp none
+#    (Zero Apple com.apple/* bypass anchors; dynamically resolves active wired Ethernet enX across USB-C/TB ports)
+./defsec/macos/shriek_macos_lockdown.sh pf-render --iface auto-wired --out-tcp 53,443,22 --out-udp 53 --in-tcp none
+./defsec/macos/shriek_macos_lockdown.sh pf-check  --iface auto-wired --out-tcp 53,443,22 --out-udp 53 --in-tcp none
 
 # 3. Quarantine & remove legacy .hermes LaunchDaemons, disable 3rd-party bloat,
 #    disable PowerNap/TCPKeepAlive/AWDL/Bonjour-multicast, and power off Wi-Fi on wired LAN
 sudo ./defsec/macos/shriek_macos_lockdown.sh phase1-live /var/root/shriek-prelockdown-backup --radios-off
 
 # 4. Raise the PF default-deny wall (arms a 60s auto-rollback deadman timer for safety)
-sudo ./defsec/macos/shriek_macos_lockdown.sh pf-up --out-tcp 53,443,22 --out-udp 53 --in-tcp none --flush-states
+sudo ./defsec/macos/shriek_macos_lockdown.sh pf-up --iface auto-wired --out-tcp 53,443,22 --out-udp 53 --in-tcp none --flush-states
 
 # 5. Verify DNS + HTTPS still work, then disarm the deadman timer & install root boot LaunchDaemon
 sudo ./defsec/macos/shriek_macos_lockdown.sh pf-confirm
