@@ -257,6 +257,11 @@ class LabyrinthEngine:
     def slot_for_tick(self, mono_tick: int) -> int:
         return mono_tick // self.config.epoch_duration_ticks
 
+    def epoch_key(self, slot: int) -> bytes:
+        """Derive a per-slot 32-byte key for MeshFrame wire MACs."""
+        msg = struct.pack(">Q", slot & 0xFFFFFFFFFFFFFFFF)
+        return hashlib.blake2b(msg, key=self._key[:64], digest_size=32, person=b"SHK-EPOK").digest()
+
     def slice_for(self, slot: int, cell_id: int = 0) -> WallSlice:
         cfg = self.config
         msg = struct.pack(">QH", slot & 0xFFFFFFFFFFFFFFFF, cell_id & 0xFFFF)

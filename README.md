@@ -19,7 +19,7 @@ Shriek splits what were previously entangled concerns into two self-contained st
    - **Boxed-until-identified**: host lane performs only path listing, `lstat`, and streaming whole-file SHA-256; unknown or untrusted bytes are parsed inside `--network none --read-only` containers.
 
 3. **`organism/` — v2 Anti-Monoculture Organism Spine**
-   Conserved germline + plastic adaptive soma ([`docs/architecture/ORGANISM-V2.md`](docs/architecture/ORGANISM-V2.md)): append-only Umbra causal ledger (`BLAKE2b` + monotonic ticks, hard `provenance='observed'` query fence), TIC-governed endocrine homeostasis, exact `96-byte` binary stigmergic mesh wire frames, $(n-1)$-dimensional shifting labyrinth with clock-warp watermarking and RFC 9562 `UUIDv8` dye-packs, and horizontal **Exosome** peer immunity gated by thymic negative selection.
+   Conserved germline + plastic adaptive soma ([`docs/architecture/ORGANISM-V2.md`](docs/architecture/ORGANISM-V2.md)): append-only Umbra causal ledger (`BLAKE2b` + monotonic ticks, hard `provenance='observed'` query fence), full Umbra temporal-integrity suite (`DQP`, `MSTF`, `WTP`, `CHT`), analytical `MicroVAE` + 1-Lipschitz `BoundaryWACGAN` + 4-way Surprisal & `"Walk in the Park"` grounding engine, TIC-governed endocrine homeostasis, stem-puck somatic specialization, deterministic `AutonomicSafetyGate`, exact `96-byte` binary stigmergic mesh wire frames, $(n-1)$-dimensional shifting labyrinth with `Q16.32` `LorenzMaelstrom` and RFC 9562 `UUIDv8` dye-packs, transferable `ExosomeSeedPack` immunity, and the unified inline `CoasterOrgan` runtime.
 
 ---
 
@@ -89,6 +89,18 @@ shriek/
 │   │   ├── rig.sh                         # Self-sealing Perfetto dissector launcher
 │   │   └── regwalk/                       # Dual-pass Go REGF parser/carver + Python HvLE LOG reconstructor
 │   └── pytoolbox/                         # Pinned 120-package forensic Python environment manifest
+├── organism/                              # Stream 3: Anti-Monoculture Cybernetic Organism Spine
+│   ├── config.py                          # Runtime-loadable OrganismConfig (zero hardcoded thresholds)
+│   ├── germline.py                        # Immutable SQLite/BLAKE2b ledger & observed!=synthesized fence
+│   ├── umbra.py                           # Composable DQP, MSTF Marzullo, WTP quorum & CHT height chain
+│   ├── manifold.py                        # Pure-stdlib MicroVAE, BoundaryWACGAN, Surprisal & Grounding
+│   ├── endocrine.py                       # TIC scalar homeostasis (cortisol, melatonin, insulin, growth)
+│   ├── evolution.py                       # Stem specialization, TIC apoptosis, SeedPack & SafetyGate
+│   ├── labyrinth.py                       # Q16.32 LorenzMaelstrom, shifting walls & UUIDv8 dye-packs
+│   ├── mesh.py                            # Fixed 96-byte binary zero-prose stigmergic LoRa/wire frame
+│   ├── exosome.py                         # Peer antibody signatures & thymic negative-selection gate
+│   ├── spore.py                           # Zero-cloud SporeTicket grafting & unilateral sever_edge()
+│   └── coaster.py                         # Unified inline CoasterOrgan loop + D91 claim re-derivation
 └── tests/                                 # Unit & cleanliness test suite
 ```
 

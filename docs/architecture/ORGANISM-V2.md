@@ -148,4 +148,28 @@ Commercial IoT spreads effortlessly because everything phones home to a vendor c
 3. **Unilateral Open Exit (`sever_edge`)**:
    - Every kinship edge is explicit and declared: either node can call `sever_edge()` at any tick to zero the dyad key immediately with zero permission ceremony and zero broken local functionality.
 
+---
+
+## 10. Universal Cybernetic Spine (`sense -> model -> refine -> safety_gate -> act`)
+
+Implemented across [`organism/umbra.py`](../../organism/umbra.py), [`organism/manifold.py`](../../organism/manifold.py), [`organism/evolution.py`](../../organism/evolution.py), and [`organism/coaster.py`](../../organism/coaster.py):
+
+1. **Multi-Puck Umbra Temporal Consensus (`organism/umbra.py`)**:
+   - **DQP (`RFC-DQP-007`)**: `{ACTIVE, OFFLINE, WARNED, DRIFTED, REENTRY}` automaton enforcing `InvNoFalsePos` (an unplugged or relocated puck goes `OFFLINE`, never `DRIFTED`) and evidence-gated re-entry (`r` consecutive `HEALTHY` readings required; never times out).
+   - **MSTF + WTP**: Marzullo interval intersection (`InvHonestKept`) and `qW = w - f_max` cluster-quorum witnessing, automatically promoting Umbra grades from `'C'` (lone puck claim, `w=1`) to `'B'`/`'A'` as spores graft in.
+   - **CHT**: Clock-free ordinal height chain where local timers license only `EMPTY_SKIP` liveness advancement (`PropNoDeadWait`), never validity.
+2. **Predictive-Coding Surprisal, `MicroVAE`, `BoundaryWACGAN` & Open-Air Grounding (`organism/manifold.py`)**:
+   - **`MicroVAE` (`16D` Latent Sketch)**: Pure-stdlib analytical VAE encoding boundary windows directly into `MeshFrame`'s `16 × int8` `latent_sketch`, hard-fenced so `provenance != 'observed'` rows raise `ProvenanceError`.
+   - **`BoundaryWACGAN`**: 1-Lipschitz weight-clipped Wasserstein critic + 5-family auxiliary threat classifier (`CLOCK_DRAG`, `SCRIPTED_BURST`, `LABYRINTH_PROBE`, `COVERT_BEACON`, `SILENCE_KILL`) rehearsing synthetic boundaries (`provenance='synthesized'`) during daytime solar surplus.
+   - **Four-Way Surprisal Gate + `"Walk in the Park"` Grounding**:
+     - `HABITUATE` ($-\log p(x) \le \tau$): `O(1)` wire pass, zero plasticity churn.
+     - `ADAPT_SOMA` (coherent benign shift, $\Delta \ell > 0$): updates `MicroVAE`.
+     - `IMMUNIZE_FREEZE` (hostile corroboration): freezes baseline weights (anti-slow-boil poisoning) and mints an `Exosome` antibody.
+     - `DROP_STATIC` (uncompressible white noise, $\Delta \ell \le 0$): dropped at TIC Nostalgia gate.
+     - `OPEN_AIR_GROUNDING` (*"walk in the park"*): when internal refinement outpaces fresh exogenous reality or latent variance pinches tight, `refine` locks **OFF** and priors anneal gently toward germline defaults until real-world observations replenish variance.
+3. **Stem-Puck Specialization, TIC Apoptosis & `AutonomicSafetyGate` (`organism/evolution.py`, `organism/coaster.py`)**:
+   - Identical `STEM` pucks differentiate from local feedback into `HOUSEHOLD_MEMBRANE`, `PERIMETER_SENTINEL`, `CANOPY_SCOUT`, or `WITNESS_ANCHOR`.
+   - `EvolutionaryRepertoire` enforces Still's Nostalgia Bound ($T - \ell \ge 0$) via apoptotic pruning of zero-utility antibodies and exports zero-PII transferable `ExosomeSeedPack`s (`shriek-seed://v2/...`).
+   - `AutonomicSafetyGate` enforces per-target cooldowns, clamps coerced external pacing (`detect_coerced_entrainment`), strictly locks out semantic/LLM workers during acute dysregulation, and pairs with `D91` `verify_delivery_claim()` re-derivation on `CoasterOrgan`.
+
 
