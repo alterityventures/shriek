@@ -54,13 +54,13 @@ module coaster_v01_top #(
     reg  [31:0] sof_mono_tick;
     reg  [31:0] navidson_skew;
     reg         navidson_survey_pend;
+    reg         navidson_skew_hit;
     reg         force_rotate_pulse;
 
-    wire navidson_skew_hit = navidson_survey_pend && (navidson_skew > NAVIDSON_FIVE_EIGHTHS);
-    wire navidson_event    = raw_tripwire_irq || navidson_skew_hit;
+    wire navidson_event = raw_tripwire_irq || navidson_skew_hit;
 
     assign pass_pkt = raw_pass_pkt && !quarantine_lock;
-    assign irq_out  = navidson_latched;
+    assign irq_out  = navidson_latched || raw_tripwire_irq;
 
     coaster_wall_top #(
         .EPOCH_TICKS(EPOCH_TICKS)
@@ -122,10 +122,12 @@ module coaster_v01_top #(
             sof_mono_tick        <= 32'd0;
             navidson_skew        <= 32'd0;
             navidson_survey_pend <= 1'b0;
+            navidson_skew_hit    <= 1'b0;
             force_rotate_pulse   <= 1'b0;
         end else begin
             force_rotate_pulse   <= 1'b0;
             navidson_survey_pend <= 1'b0;
+            navidson_skew_hit    <= navidson_survey_pend && (navidson_skew > NAVIDSON_FIVE_EIGHTHS);
 
             // Hardware Start-of-Frame timestamp capture (eliminates SPI SCLK serialization delay)
             if (spi_sof) begin

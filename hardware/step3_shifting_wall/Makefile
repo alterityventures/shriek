@@ -19,7 +19,7 @@ synth:
 pnr: synth
 	nextpnr-ecp5 --25k --package CABGA381 --speed 6 --out-of-context \
 		--pre-pack clocks.py \
-		--json $(BUILD_DIR)/$(TOP).json --textcfg $(BUILD_DIR)/$(TOP).config
+		--json $(BUILD_DIR)/$(TOP).json --write $(BUILD_DIR)/$(TOP)_pnr.json
 
 schem:
 	@mkdir -p $(BUILD_DIR)
