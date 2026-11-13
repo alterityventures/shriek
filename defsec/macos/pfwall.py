@@ -30,6 +30,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -41,6 +42,8 @@ from typing import Any
 
 SCHEMA_VERSION = "shriek.defsec.macos.pfwall.v1"
 IFACE_RE = re.compile(r"^[a-z]+[0-9]+$")
+IF_FLAGS_RE = re.compile(r"^([a-zA-Z0-9_]+):\s+flags=[0-9a-fA-Fx]+<([^>]*)>")
+SC_PREFS_PLIST = Path("/Library/Preferences/SystemConfiguration/preferences.plist")
 IPV4_CIDR_RE = re.compile(
     r"^(?:\d{1,3}\.){3}\d{1,3}(?:/(?:[0-9]|[12][0-9]|3[0-2]))?$"
 )
@@ -991,70 +994,210 @@ def _strip_nonloopback_ipv6_addrs(
     return removed
 
 
+def _parse_ifconfig_flags(ifconfig_output: str) -> dict[str, set[str]]:
+    """Parse `ifconfig -a` interface header lines into `{ifname: {FLAG, ...}}`."""
+    flags_by_if: dict[str, set[str]] = {}
+    for line in ifconfig_output.splitlines():
+        if not line or line[0].isspace():
+            continue
+        m = IF_FLAGS_RE.match(line)
+        if m:
+            ifname = m.group(1)
+            raw_flags = m.group(2).strip()
+            flags_by_if[ifname] = {f.strip() for f in raw_flags.split(",") if f.strip()} if raw_flags else set()
+    return flags_by_if
+
+
+def _inspect_sc_preferences(prefs_path: Path = SC_PREFS_PLIST) -> dict[str, Any] | None:
+    """Read-only inspection of `preferences.plist` so steady-state `ensure` makes zero `SCPreferences` writes."""
+    try:
+        pl = plistlib.loads(prefs_path.read_bytes())
+    except (OSError, plistlib.InvalidFileException, ValueError, TypeError):
+        return None
+    if not isinstance(pl, dict):
+        return None
+    current_set = str(pl.get("CurrentSet") or "")
+    set_id = current_set.rsplit("/", 1)[-1] if current_set else ""
+    sets_map = pl.get("Sets") or {}
+    active_set = sets_map.get(set_id) if isinstance(sets_map, dict) and set_id else None
+    if not isinstance(active_set, dict):
+        return None
+    svc_links = ((active_set.get("Network") or {}).get("Service") or {})
+    net_services = pl.get("NetworkServices") or {}
+    if not isinstance(svc_links, dict) or not isinstance(net_services, dict):
+        return None
+
+    has_thunderbolt_bridge = False
+    services_needing_v6off: list[str] = []
+    for svc_id in svc_links:
+        svc_obj = net_services.get(svc_id)
+        if not isinstance(svc_obj, dict):
+            continue
+        iface_obj = svc_obj.get("Interface") or {}
+        if isinstance(iface_obj, dict) and iface_obj.get("HiddenConfiguration") is True:
+            continue
+        name = str(
+            svc_obj.get("UserDefinedName")
+            or (iface_obj.get("UserDefinedName") if isinstance(iface_obj, dict) else "")
+            or ""
+        ).strip()
+        if not name:
+            continue
+        if name == "Thunderbolt Bridge" or (
+            isinstance(iface_obj, dict) and iface_obj.get("DeviceName") == "bridge0"
+        ):
+            has_thunderbolt_bridge = True
+            continue
+        ip6_obj = svc_obj.get("IPv6") or {}
+        v6_off = isinstance(ip6_obj, dict) and (
+            ip6_obj.get("__INACTIVE__") is True or ip6_obj.get("ConfigMethod") == "Off"
+        )
+        if not v6_off:
+            services_needing_v6off.append(name)
+
+    return {
+        "has_thunderbolt_bridge": has_thunderbolt_bridge,
+        "services_needing_v6off": sorted(set(services_needing_v6off)),
+    }
+
+
 def apply_kernel_hardening(
     *,
     allow_ipv6: bool = False,
     allow_awdl: bool = False,
     active_wan_iface: str | None = None,
-) -> None:
-    """Enforce anti-MITM sysctls, down-then-destroy L2 bridges/legacy tunnels, down idle NICs, and strip link-local IPv6."""
+) -> list[str]:
+    """Read-before-write idempotent kernel/interface hardening (zero `SCPreferences` churn when steady)."""
+    actions: list[str] = []
     sysctl_bin = shutil.which("sysctl") or "/usr/sbin/sysctl"
     ns_bin = shutil.which("networksetup") or "/usr/sbin/networksetup"
-    for oid, val in HOSTILE_NET_SYSCTLS:
-        subprocess.run([sysctl_bin, "-w", f"{oid}={val}"], capture_output=True, check=False)
 
-    # Down then destroy Thunderbolt Bridge (clears PROMISC on en1/en2) and legacy RFC4213/3056 tunnels (gif0/stf0)
-    for destroy_if in ("bridge0", "gif0", "stf0"):
-        if destroy_if != active_wan_iface:
-            subprocess.run(["/sbin/ifconfig", destroy_if, "down"], capture_output=True, check=False)
-            subprocess.run(
-                ["/sbin/ifconfig", destroy_if, "destroy"], capture_output=True, check=False
-            )
-
-    subprocess.run(
-        [ns_bin, "-setnetworkserviceenabled", "Thunderbolt Bridge", "off"],
-        capture_output=True,
-        check=False,
-    )
-    subprocess.run(
-        [ns_bin, "-removenetworkservice", "Thunderbolt Bridge"],
-        capture_output=True,
-        check=False,
-    )
-
-    # Keep Thunderbolt bridge member ports (en1, en2) and idle companion ports (en3, en4) administratively down
-    for idle_if in ("en1", "en2", "en3", "en4"):
-        if active_wan_iface and idle_if != active_wan_iface:
-            subprocess.run(["/sbin/ifconfig", idle_if, "down"], capture_output=True, check=False)
-        elif not active_wan_iface and idle_if in ("en1", "en2"):
-            subprocess.run(["/sbin/ifconfig", idle_if, "down"], capture_output=True, check=False)
-
-    # When operating on a wired Ethernet uplink, ensure Wi-Fi enX also drops its UP flag
-    wifi_devs = discover_wifi_ifaces()
-    if active_wan_iface and active_wan_iface not in wifi_devs:
-        for wdev in wifi_devs:
-            subprocess.run(["/sbin/ifconfig", wdev, "down"], capture_output=True, check=False)
-
+    target_sysctls: list[tuple[str, str]] = list(HOSTILE_NET_SYSCTLS)
     if not allow_ipv6:
-        for oid6 in (
-            "net.inet6.ip6.accept_rtadv=0",
-            "net.inet6.ip6.redirect=0",
-            "net.inet6.ip6.forwarding=0",
-        ):
-            subprocess.run([sysctl_bin, "-w", oid6], capture_output=True, check=False)
+        target_sysctls.extend(
+            [
+                ("net.inet6.ip6.redirect", "0"),
+                ("net.inet6.ip6.forwarding", "0"),
+            ]
+        )
+
+    cur_sysctls: dict[str, str] = {}
+    read_proc = subprocess.run(
+        [sysctl_bin] + [oid for oid, _ in target_sysctls],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    for ln in read_proc.stdout.splitlines():
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            cur_sysctls[k.strip()] = v.strip()
+
+    for oid, val in target_sysctls:
+        if cur_sysctls.get(oid) != val:
+            w_proc = subprocess.run(
+                [sysctl_bin, "-w", f"{oid}={val}"], capture_output=True, check=False
+            )
+            if w_proc.returncode == 0:
+                actions.append(f"sysctl:{oid}={val}")
+
+    if_proc = subprocess.run(["/sbin/ifconfig", "-a"], capture_output=True, text=True, check=False)
+    ifconfig_raw = if_proc.stdout if if_proc.returncode == 0 else ""
+    if_flags = _parse_ifconfig_flags(ifconfig_raw)
+
+    def _down_if_up(ifname: str) -> None:
+        if "UP" in if_flags.get(ifname, set()):
+            rc = subprocess.run(
+                ["/sbin/ifconfig", ifname, "down"], capture_output=True, check=False
+            ).returncode
+            if rc == 0:
+                actions.append(f"ifconfig_down:{ifname}")
+
+    # Down then destroy dynamic bridge0 cloner if present; down legacy gif0/stf0 pseudo-devices only if UP
+    if "bridge0" != active_wan_iface and "bridge0" in if_flags:
+        _down_if_up("bridge0")
+        rc_b = subprocess.run(
+            ["/sbin/ifconfig", "bridge0", "destroy"], capture_output=True, check=False
+        ).returncode
+        if rc_b == 0:
+            actions.append("ifconfig_destroy:bridge0")
+
+    for tunnel_if in ("gif0", "stf0"):
+        if tunnel_if != active_wan_iface:
+            _down_if_up(tunnel_if)
+
+    sc_state = _inspect_sc_preferences()
+    if sc_state is not None:
+        need_bridge_remove = bool(sc_state["has_thunderbolt_bridge"])
+        candidate_v6_svcs = list(sc_state["services_needing_v6off"])
+    else:
+        need_bridge_remove = False
+        candidate_v6_svcs = []
         svcs_proc = subprocess.run(
             [ns_bin, "-listallnetworkservices"], capture_output=True, text=True, check=False
         )
         if svcs_proc.returncode == 0:
             for ln in svcs_proc.stdout.splitlines()[1:]:
                 svc = ln.strip().lstrip("*").strip()
-                if svc:
-                    subprocess.run([ns_bin, "-setv6off", svc], capture_output=True, check=False)
-        _strip_nonloopback_ipv6_addrs()
+                if svc == "Thunderbolt Bridge":
+                    need_bridge_remove = True
+                elif svc:
+                    candidate_v6_svcs.append(svc)
+
+    if need_bridge_remove:
+        subprocess.run(
+            [ns_bin, "-setnetworkserviceenabled", "Thunderbolt Bridge", "off"],
+            capture_output=True,
+            check=False,
+        )
+        rc_rm = subprocess.run(
+            [ns_bin, "-removenetworkservice", "Thunderbolt Bridge"],
+            capture_output=True,
+            check=False,
+        ).returncode
+        if rc_rm == 0:
+            actions.append("remove_service:Thunderbolt Bridge")
+
+    # Keep Thunderbolt bridge member ports (en1, en2) and idle companion ports (en3, en4) administratively down
+    for idle_if in ("en1", "en2", "en3", "en4"):
+        if active_wan_iface and idle_if != active_wan_iface:
+            _down_if_up(idle_if)
+        elif not active_wan_iface and idle_if in ("en1", "en2"):
+            _down_if_up(idle_if)
+
+    # When operating on a wired Ethernet uplink, ensure Wi-Fi enX also drops its UP flag (only probe if another en* is UP)
+    if active_wan_iface:
+        other_up_en = [
+            ifn
+            for ifn, fl in if_flags.items()
+            if ifn.startswith("en") and ifn != active_wan_iface and "UP" in fl
+        ]
+        if other_up_en:
+            wifi_devs = discover_wifi_ifaces()
+            if active_wan_iface not in wifi_devs:
+                for wdev in wifi_devs:
+                    _down_if_up(wdev)
+
+    if not allow_ipv6:
+        for svc in candidate_v6_svcs:
+            info_proc = subprocess.run(
+                [ns_bin, "-getinfo", svc], capture_output=True, text=True, check=False
+            )
+            if info_proc.returncode == 0 and "IPv6: Off" in info_proc.stdout:
+                continue
+            rc_v6 = subprocess.run(
+                [ns_bin, "-setv6off", svc], capture_output=True, check=False
+            ).returncode
+            if rc_v6 == 0:
+                actions.append(f"setv6off:{svc}")
+        for stripped_addr in _strip_nonloopback_ipv6_addrs(ifconfig_raw):
+            actions.append(f"strip_inet6:{stripped_addr}")
 
     if not allow_awdl:
         for mesh_if in ("awdl0", "llw0", "ap1"):
-            subprocess.run(["/sbin/ifconfig", mesh_if, "down"], capture_output=True, check=False)
+            _down_if_up(mesh_if)
+
+    return actions
 
 
 def syntax_check_pf(ruleset_text: str) -> tuple[bool, str]:
@@ -1278,7 +1421,7 @@ def ensure_boot_policy() -> dict[str, Any]:
     meta = json.loads(ETC_SHRIEK_PF_STATE.read_text(encoding="utf-8"))
     iface_cfg = meta.get("iface_mode", "auto")
     iface = resolve_iface_mode(iface_cfg)
-    apply_kernel_hardening(
+    hardening_actions = apply_kernel_hardening(
         allow_ipv6=bool(meta.get("allow_ipv6", False)),
         allow_awdl=bool(meta.get("allow_awdl", False)),
         active_wan_iface=iface,
@@ -1332,7 +1475,14 @@ def ensure_boot_policy() -> dict[str, Any]:
     info = subprocess.run(["/sbin/pfctl", "-s", "info"], capture_output=True, text=True, check=False).stdout
     rules = subprocess.run(["/sbin/pfctl", "-s", "rules"], capture_output=True, text=True, check=False).stdout
     if "Status: Enabled" in info and f"on {iface} " in rules and disk_sha256 == expected_sha256:
-        return {"status": "ALREADY_ENFORCED", "iface": iface, "profile": meta.get("profile", "direct")}
+        out: dict[str, Any] = {
+            "status": "ALREADY_ENFORCED",
+            "iface": iface,
+            "profile": meta.get("profile", "direct"),
+        }
+        if hardening_actions:
+            out["hardening_actions"] = hardening_actions
+        return out
 
     meta["resolved_iface"] = iface
     return apply_ruleset(ruleset, meta, confirm_within=0, flush_states=False)
@@ -1346,6 +1496,14 @@ def install_launchdaemon() -> dict[str, Any]:
     os.chown(INSTALLED_BIN_PATH, 0, 0)
     os.chmod(INSTALLED_BIN_PATH, 0o755)
 
+    daemon_log = Path("/var/log/shriek-pfwall.log")
+    try:
+        if daemon_log.is_file() and daemon_log.stat().st_size > 131_072:
+            tail_lines = daemon_log.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
+            daemon_log.write_text("\n".join(tail_lines) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
     plist_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -1357,11 +1515,12 @@ def install_launchdaemon() -> dict[str, Any]:
         <string>/usr/bin/python3</string>
         <string>{INSTALLED_BIN_PATH}</string>
         <string>ensure</string>
+        <string>--quiet-steady</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
     <key>ThrottleInterval</key>
-    <integer>2</integer>
+    <integer>5</integer>
     <key>WatchPaths</key>
     <array>
         <string>/Library/Preferences/SystemConfiguration</string>
@@ -1951,7 +2110,12 @@ def main(argv: list[str] | None = None) -> int:
     p_hoff.add_argument("--dns-servers", default="10.64.0.1,100.64.0.0/26", help="Inner tunnel DNS servers (default: '10.64.0.1,100.64.0.0/26')")
 
     subs.add_parser("confirm", help="Disarm the 60s deadman rollback timer after verifying connectivity")
-    subs.add_parser("ensure", help="Boot/LaunchDaemon idempotent enforcement check")
+    p_ens = subs.add_parser("ensure", help="Boot/LaunchDaemon idempotent enforcement check")
+    p_ens.add_argument(
+        "--quiet-steady",
+        action="store_true",
+        help="Suppress stdout when status is ALREADY_ENFORCED with zero hardening drift",
+    )
     subs.add_parser("install-daemon", help="Install root:wheel LaunchDaemon (/Library/LaunchDaemons/org.shriek.pfwall.plist)")
     subs.add_parser("panic-lock", help="Total non-loopback network cutoff (blocks 100%% of in/out traffic)")
     subs.add_parser("down", help="Emergency disable PF (`pfctl -d`) and restore backup /etc/pf.conf")
@@ -2040,7 +2204,13 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "ensure":
             res = ensure_boot_policy()
-            print(json.dumps(res, sort_keys=True))
+            if not (
+                args.quiet_steady
+                and res.get("status") == "ALREADY_ENFORCED"
+                and not res.get("hardening_actions")
+            ):
+                res_log = {"ts": utc_now_iso(), **res} if args.quiet_steady else res
+                print(json.dumps(res_log, sort_keys=True))
             return 0
 
         if args.cmd == "install-daemon":

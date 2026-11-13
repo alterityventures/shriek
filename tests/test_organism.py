@@ -221,7 +221,7 @@ class TestLabyrinthAndDyePacks(unittest.TestCase):
         lsb_wrong = LorenzMaelstrom(master_key=b"instigator-secret-three-keys-001", super_epoch=7)
         lsb_wrong.constants = replace(true_flow.constants, sigma_fp=true_flow.constants.sigma_fp ^ 1)
         bad_ic = lsb_wrong.rewind_to_initial(spun, steps=500)
-        flipped_bits = sum((a ^ b).bit_count() for a, b in zip(initial_ic, bad_ic))
+        flipped_bits = sum(bin(a ^ b).count("1") for a, b in zip(initial_ic, bad_ic))
         self.assertGreater(flipped_bits, 60)  # ~96 expected out of 192 bits
 
 

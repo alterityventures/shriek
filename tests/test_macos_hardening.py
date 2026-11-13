@@ -9,8 +9,14 @@ from pathlib import Path
 
 import json
 import plistlib
+import subprocess
+from unittest import mock
 from defsec.macos.pfwall import (
+    HOSTILE_NET_SYSCTLS,
+    _inspect_sc_preferences,
+    _parse_ifconfig_flags,
     _strip_nonloopback_ipv6_addrs,
+    apply_kernel_hardening,
     detect_default_route_iface,
     discover_wifi_ifaces,
     inspect_dhcp_anomalies,
@@ -500,6 +506,98 @@ class TestMacOSXPCServiceCatalog(unittest.TestCase):
         self.assertIn("/opt/local", ROOT_PENTEST_REMOVAL_PATHS)
         self.assertNotIn("/Applications/Mullvad VPN.app", ROOT_PENTEST_REMOVAL_PATHS)
         self.assertNotIn("/Applications/Wireshark.app", ROOT_PENTEST_REMOVAL_PATHS)
+
+    def test_steady_state_kernel_hardening_makes_zero_scpreferences_writes(self) -> None:
+        sample_if = (
+            "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n"
+            "\tinet 127.0.0.1 netmask 0xff000000\n"
+            "\tinet6 ::1 prefixlen 128\n"
+            "gif0: flags=8010<POINTOPOINT,MULTICAST> mtu 1280\n"
+            "stf0: flags=0<> mtu 1280\n"
+            "en0: flags=8822<BROADCAST,SMART,SIMPLEX,MULTICAST> mtu 1500\n"
+            "awdl0: flags=8822<BROADCAST,SMART,SIMPLEX,MULTICAST> mtu 1500\n"
+            "llw0: flags=8822<BROADCAST,SMART,SIMPLEX,MULTICAST> mtu 1500\n"
+            "ap1: flags=8822<BROADCAST,SMART,SIMPLEX,MULTICAST> mtu 1500\n"
+            "en7: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+            "\tinet 192.168.1.50 netmask 0xffffff00\n"
+            "utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1260\n"
+            "\tinet 10.64.0.2 --> 0.0.0.0 netmask 0xff000000\n"
+        )
+        flags = _parse_ifconfig_flags(sample_if)
+        self.assertIn("UP", flags["en7"])
+        self.assertNotIn("UP", flags["en0"])
+        self.assertEqual(flags["stf0"], set())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs = Path(tmp) / "preferences.plist"
+            prefs_data = {
+                "CurrentSet": "/Sets/SET-1",
+                "Sets": {
+                    "SET-1": {
+                        "Network": {
+                            "Service": {
+                                "SVC-WIFI": {"__LINK__": "/NetworkServices/SVC-WIFI"},
+                                "SVC-LAN": {"__LINK__": "/NetworkServices/SVC-LAN"},
+                                "SVC-HIDDEN": {"__LINK__": "/NetworkServices/SVC-HIDDEN"},
+                            }
+                        }
+                    }
+                },
+                "NetworkServices": {
+                    "SVC-WIFI": {
+                        "UserDefinedName": "Wi-Fi",
+                        "IPv6": {"ConfigMethod": "Automatic", "__INACTIVE__": True},
+                        "Interface": {"DeviceName": "en0"},
+                    },
+                    "SVC-LAN": {
+                        "UserDefinedName": "USB 10/100/1G/2.5G LAN",
+                        "IPv6": {"ConfigMethod": "Automatic", "__INACTIVE__": True},
+                        "Interface": {"DeviceName": "en7"},
+                    },
+                    "SVC-HIDDEN": {
+                        "UserDefinedName": "Ethernet Adapter (en3)",
+                        "IPv6": {"ConfigMethod": "Automatic"},
+                        "Interface": {"DeviceName": "en3", "HiddenConfiguration": True},
+                    },
+                    "SVC-ORPHAN-BRIDGE": {
+                        "UserDefinedName": "Thunderbolt Bridge",
+                        "IPv6": {"ConfigMethod": "Automatic"},
+                        "Interface": {"DeviceName": "bridge0"},
+                    },
+                },
+            }
+            prefs.write_bytes(plistlib.dumps(prefs_data))
+            sc_steady = _inspect_sc_preferences(prefs)
+            self.assertEqual(
+                sc_steady,
+                {"has_thunderbolt_bridge": False, "services_needing_v6off": []},
+            )
+
+            # Verify steady-state apply_kernel_hardening spawns ZERO networksetup, ifconfig down, or sysctl -w calls
+            sysctl_lines = "\n".join(
+                f"{oid}: {val}"
+                for oid, val in list(HOSTILE_NET_SYSCTLS)
+                + [("net.inet6.ip6.redirect", "0"), ("net.inet6.ip6.forwarding", "0")]
+            ) + "\n"
+            calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+                calls.append(list(cmd))
+                if cmd[0].endswith("sysctl") and "-w" not in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=sysctl_lines, stderr="")
+                if cmd[:2] == ["/sbin/ifconfig", "-a"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=sample_if, stderr="")
+                raise AssertionError(f"Unexpected mutating subprocess in steady state: {cmd}")
+
+            with (
+                mock.patch("defsec.macos.pfwall._inspect_sc_preferences", return_value=sc_steady),
+                mock.patch("defsec.macos.pfwall.subprocess.run", side_effect=fake_run),
+            ):
+                actions = apply_kernel_hardening(
+                    allow_ipv6=False, allow_awdl=False, active_wan_iface="en7"
+                )
+            self.assertEqual(actions, [])
+            self.assertEqual(len(calls), 2)  # Only 1 sysctl read + 1 ifconfig -a read!
 
 
 if __name__ == "__main__":
