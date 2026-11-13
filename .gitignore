@@ -9,12 +9,17 @@ dist/
 build/
 .pytest_cache/
 
-# Go build outputs (keep source only; never commit compiled binaries)
+# Go & FPGA build outputs (keep source only; never commit compiled binaries or waveforms)
 forensics/dissectors/regwalk/regwalk
 *.exe
 *.bin
 *.so
 *.dylib
+*.vvp
+*.vcd
+*.fst
+*.bit
+*.svf
 
 # Runtime & analysis outputs (never commit operational outputs or evidence)
 out/
