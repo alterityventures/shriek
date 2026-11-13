@@ -1,5 +1,5 @@
-BUILD_DIR ?= /tmp/shriek_lorenz_core
-TOP       := lorenz_core
+BUILD_DIR ?= /tmp/shriek_ariadne
+TOP       := ariadne_thread
 
 .PHONY: sim wave synth pnr schem clean
 
@@ -15,8 +15,9 @@ synth:
 	@mkdir -p $(BUILD_DIR)
 	yosys -p "read_verilog $(TOP).v; synth_ecp5 -top $(TOP) -json $(BUILD_DIR)/$(TOP).json; stat"
 
+# Control-plane key organ runs on a calm 40 MHz rail (25 ns door > 21.1 ns 64b DSP path)
 pnr: synth
-	nextpnr-ecp5 --25k --package CABGA381 --speed 6 --freq 125 --out-of-context \
+	nextpnr-ecp5 --25k --package CABGA381 --speed 6 --freq 40 --out-of-context \
 		--json $(BUILD_DIR)/$(TOP).json --textcfg $(BUILD_DIR)/$(TOP).config
 
 schem:

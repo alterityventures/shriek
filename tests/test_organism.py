@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from organism import (
+    AriadneThread,
     AutonomicSafetyGate,
     BoundaryObservation,
     BoundaryWACGAN,
@@ -231,6 +232,14 @@ class TestLabyrinthAndDyePacks(unittest.TestCase):
         bad_ic = lsb_wrong.rewind_to_initial(spun, steps=500)
         flipped_bits = sum(bin(a ^ b).count("1") for a, b in zip(initial_ic, bad_ic))
         self.assertGreater(flipped_bits, 60)
+
+        # AriadneThread continuous 1D topological invariant back to entrance
+        ariadne = AriadneThread(master_key=b"instigator-secret-three-keys-001", super_epoch=7)
+        deep_in_maze = ariadne.spin_forward(turns=256)
+        self.assertNotEqual(deep_in_maze, ariadne.entrance_xyz)
+        self.assertTrue(ariadne.verify_thread(deep_in_maze, turns=256))
+        wrong_ariadne = AriadneThread(master_key=b"instigator-secret-three-keys-002", super_epoch=7)
+        self.assertFalse(wrong_ariadne.verify_thread(deep_in_maze, turns=256))
 
 
 class TestExosomeAndThymusGate(unittest.TestCase):

@@ -245,6 +245,50 @@ class LorenzMaelstrom:
         return (x, y, z)
 
 
+class AriadneThread:
+    """Continuous 1D reversible braid anchoring the instigator back to the Labyrinth entrance.
+
+    While outsiders observe only disconnected (n-1)-dimensional horizon shadows,
+    holding AriadneThread lets the organism spin forward `turns` chaotic crossings
+    (D1 -> D2 -> D3) and unwind home (D3 -> D2 -> D1) to `entrance_xyz` with 0 bit error.
+    """
+
+    def __init__(
+        self,
+        master_key: bytes,
+        super_epoch: int = 0,
+        entrance_xyz: tuple[int, int, int] | None = None,
+    ) -> None:
+        self.maelstrom = LorenzMaelstrom(master_key=master_key, super_epoch=super_epoch)
+        if entrance_xyz is None:
+            digest = hashlib.blake2b(
+                struct.pack(">Q", super_epoch & 0xFFFFFFFFFFFFFFFF),
+                key=master_key[:64],
+                digest_size=24,
+                person=b"SHK-ARIA",
+            ).digest()
+            self.entrance_xyz: tuple[int, int, int] = struct.unpack(">QQQ", digest)
+        else:
+            M = 0xFFFFFFFFFFFFFFFF
+            self.entrance_xyz = (
+                entrance_xyz[0] & M,
+                entrance_xyz[1] & M,
+                entrance_xyz[2] & M,
+            )
+
+    def spin_forward(self, turns: int) -> tuple[int, int, int]:
+        """Advance from `entrance_xyz` along the 3-strand braid for `turns` crossings."""
+        return self.maelstrom.evolve_reversible(self.entrance_xyz, steps=turns)
+
+    def unwind_to_entrance(self, current_xyz: tuple[int, int, int], turns: int) -> tuple[int, int, int]:
+        """Pull Ariadne's thread in reverse crossing order (D3 -> D2 -> D1) back toward entrance."""
+        return self.maelstrom.rewind_to_initial(current_xyz, steps=turns)
+
+    def verify_thread(self, current_xyz: tuple[int, int, int], turns: int) -> bool:
+        """Return True iff `current_xyz` unwinds bit-for-bit back to `entrance_xyz`."""
+        return self.unwind_to_entrance(current_xyz, turns) == self.entrance_xyz
+
+
 class LabyrinthEngine:
     """Deterministic keyed projection engine for shifting walls, clock warps, and dye stamps."""
 

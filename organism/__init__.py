@@ -20,7 +20,7 @@ from .evolution import (
 )
 from .exosome import Exosome, ThymusGate
 from .germline import CausalEvent, GermlineLedger, ProvenanceError, TamperError
-from .labyrinth import DyeStamp, LabyrinthEngine, LorenzConstants, LorenzMaelstrom, WallSlice
+from .labyrinth import AriadneThread, DyeStamp, LabyrinthEngine, LorenzConstants, LorenzMaelstrom, WallSlice
 from .manifold import (
     BoundaryWACGAN,
     ManifoldEngine,
@@ -48,6 +48,7 @@ from .umbra import (
 
 __all__ = [
     "ActiveAntibody",
+    "AriadneThread",
     "AutonomicSafetyGate",
     "BoundaryObservation",
     "BoundaryWACGAN",
