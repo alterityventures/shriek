@@ -41,6 +41,7 @@ module tb_coaster_wall;
         .beta_fp      (TRUE_BETA),
         .pkt_valid    (pkt_valid),
         .dst_port     (dst_port),
+        .force_rotate (1'b0),
         .wire_armed   (wire_armed),
         .mono_tick    (mono_tick),
         .epoch_slot   (epoch_slot),
@@ -52,7 +53,7 @@ module tb_coaster_wall;
         .tripwire_irq (tripwire_irq)
     );
 
-    task send_probe(input [15:0] p, input [183:0] label);
+    task send_probe(input [15:0] p, input [271:0] label);
         begin
             @(negedge clk_wire);
             pkt_valid = 1'b1;

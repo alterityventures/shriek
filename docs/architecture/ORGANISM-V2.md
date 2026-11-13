@@ -71,10 +71,13 @@ By the holographic boundary principle (area vs. bulk volume), every causal inter
 2. **Broken Clock Watermark ($t' = f_{K_t}(t)$)**:
    - Decoy and quarantine sandboxes expose a smooth, deterministic phase-modulated virtual clock $t' = t + A \sin(\omega t + \phi_{K_t})$.
    - Any sleeper implant calling `sleep(Delta)` inside that cell emits network frames whose true Umbra inter-arrival deltas follow $f_{K_t}^{-1}$ — watermarking which cell and process originated an encrypted stream in `>= 4` packets without decrypting a byte.
-2. **Shifting Walls & Polyglot Hallways**:
+3. **The Navidson Gauge (`NavidsonSurvey` / `navidson_skew`)**:
+   - Named after Will Navidson's `5/8`-inch interior-vs-exterior tape discrepancy: compares elapsed interior crystal time ($\Delta \text{mono\_tick}$) against exterior horizon wall-clock claims ($\Delta \text{claimed\_ts\_ns}$) and vanished-hallway touches (`retired_port`).
+   - Whenever exterior time balks on an unannounced leap-second step, drags under a `24h` leap-smear (`~11.57 ppm`) / NTP rollback beyond `5/8` (`0.625`) of the horizon tolerance (`NAVIDSON_FIVE_EIGHTHS`), or an external scanner knocks on a doorway that existed two epochs ago (`vanished_hallway` / `navidson_latched` in `coaster_v01_top.v`), the gauge raises an immediate hardware `irq_out` and World-Court anomaly.
+4. **Shifting Walls & Polyglot Hallways**:
    - Ephemeral service ports, IPv6 host suffixes, and decoy ABI/ISA personas (`aarch64-musl`, `riscv64-linux`, `openbsd-pf`, `s390x-jail`, `fpga-fsm`) rotate via `PRF(K_t, slot)`.
    - Authorized peers step cleanly using the current epoch key; any packet touching a retired slot (`slot < current - grace`) is a zero-false-positive reconnaissance indicator.
-3. **Zero-Privilege UV Dye-Packs**:
+5. **Zero-Privilege UV Dye-Packs**:
    - Reachable perimeter boxes hold **zero crown-jewel data**.
    - Decoy trees carry RFC 9562 **`UUIDv8` cryptographic stains** embedding `(cell_id, epoch_id, 62-bit keyed tag)` alongside zero-IAM cloud honeytokens and unique authoritative DNS SNI names. When an intruder's OS indexer (e.g. Spotlight/Search), RAG pipeline, or automated credential checker touches the loot, third-party audit logs and file indexes record exact cell-and-tick provenance passively.
 

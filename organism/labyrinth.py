@@ -35,6 +35,33 @@ class DyeStamp:
     nonce14: int
 
 
+# The Navidson constant (5/8 = 0.625): normalized threshold where interior monotonic bulk time
+# exceeds exterior horizon wall-clock claims ("5/8 of an inch is a lot when you balk on leap seconds").
+NAVIDSON_FIVE_EIGHTHS: float = 0.625
+
+
+@dataclass(frozen=True)
+class NavidsonSurvey:
+    """Interior-bulk vs. exterior-horizon metric survey (`House of Leaves` 5/8 gauge).
+
+    Compares elapsed interior oscillator time (`mono_delta_ns`) against exterior wall-clock
+    claims (`claimed_delta_ns`) alongside vanished-hallway touches (`retired_wall`):
+      - `discrepancy_ns`: signed `mono_delta_ns - claimed_delta_ns` (>0 when interior lived
+        longer than the exterior clock admits, e.g. leap-second step or NTP drag).
+      - `ppm_skew`: relative clock-drag / leap-smear rate in parts per million.
+      - `five_eighths_ratio`: `abs(discrepancy_ns) / tolerance_ns` (>= 0.625 trips anomaly).
+      - `vanished_hallway`: True when `dst_port` strikes a retired Labyrinth doorway.
+      - `anomaly`: True iff `five_eighths_ratio >= 0.625` or `vanished_hallway` is True.
+    """
+    mono_delta_ns: int
+    claimed_delta_ns: int
+    discrepancy_ns: int
+    ppm_skew: float
+    five_eighths_ratio: float
+    vanished_hallway: bool
+    anomaly: bool
+
+
 # Fixed-point Q16.32 arithmetic: zero IEEE-754 FPU drift across x86, ARM, RISC-V, ESP32, and ECP5 FPGA RTL.
 _FP_SHIFT = 32
 _FP_ONE = 1 << _FP_SHIFT
@@ -337,6 +364,47 @@ class LabyrinthEngine:
             if current_slot - delta >= 0 and dst_port == self.slice_for(current_slot - delta, cell_id).port:
                 return "tripwire_retired_wall"
         return "dark_wall"
+
+    def navidson_survey(
+        self,
+        *,
+        mono_delta_ns: int,
+        claimed_delta_ns: int,
+        tolerance_ns: int = 50_000_000,
+        current_slot: int | None = None,
+        cell_id: int = 0,
+        dst_port: int | None = None,
+    ) -> NavidsonSurvey:
+        """Measure interior-vs-exterior metric discrepancy ('5/8 of an inch' Navidson gauge).
+
+        Catches unannounced leap-second steps (`1_000_000_000 ns`), sustained 24-hour leap-smears
+        (`~11.57 ppm` drag), NTP rollback/spoofing, and probes touching vanished Labyrinth doorways.
+        """
+        if tolerance_ns <= 0:
+            raise ValueError("tolerance_ns must be positive")
+        disc = int(mono_delta_ns) - int(claimed_delta_ns)
+        denom = max(1, abs(int(mono_delta_ns)))
+        ppm = round((abs(disc) / denom) * 1_000_000.0, 6)
+        ratio = round(abs(disc) / float(tolerance_ns), 6)
+        vanished = False
+        if current_slot is not None and dst_port is not None:
+            vanished = (
+                self.classify_wall_touch(
+                    current_slot=current_slot,
+                    cell_id=cell_id,
+                    dst_port=dst_port,
+                )
+                == "tripwire_retired_wall"
+            )
+        return NavidsonSurvey(
+            mono_delta_ns=int(mono_delta_ns),
+            claimed_delta_ns=int(claimed_delta_ns),
+            discrepancy_ns=disc,
+            ppm_skew=ppm,
+            five_eighths_ratio=ratio,
+            vanished_hallway=vanished,
+            anomaly=(ratio >= NAVIDSON_FIVE_EIGHTHS) or vanished,
+        )
 
     # --- Broken-Clock Watermark: t' = t + A * sin(omega * t + phi_cell) ---
 

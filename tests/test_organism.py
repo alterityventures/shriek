@@ -31,6 +31,8 @@ from organism import (
     ManifoldEngine,
     MeshFrame,
     MicroVAE,
+    NAVIDSON_FIVE_EIGHTHS,
+    NavidsonSurvey,
     OrganCapability,
     OrganismConfig,
     PlasticityMode,
@@ -651,6 +653,51 @@ class TestEvolutionSpecializationAndCoaster(unittest.TestCase):
         self.assertTrue(ok_sev)
         self.assertEqual(st_sev, DQPState.OFFLINE)
         self.assertEqual(coaster.ledger.verify_chain(), len(coaster.ledger.query_evidence()))
+
+    def test_navidson_survey_five_eighths_leap_and_vanished_hallway(self) -> None:
+        lab = LabyrinthEngine(master_key=b"house-of-leaves-ash-tree-lane-key")
+        self.assertAlmostEqual(NAVIDSON_FIVE_EIGHTHS, 5.0 / 8.0)
+
+        # 1. Coherent exterior clock within 5/8 of 50 ms horizon tolerance -> calm
+        calm = lab.navidson_survey(
+            mono_delta_ns=10_000_000_000,
+            claimed_delta_ns=9_995_000_000,
+            tolerance_ns=50_000_000,
+        )
+        self.assertIsInstance(calm, NavidsonSurvey)
+        self.assertFalse(calm.anomaly)
+        self.assertLess(calm.five_eighths_ratio, NAVIDSON_FIVE_EIGHTHS)
+
+        # 2. Balked 1-second leap step + 1-hour 11.57 ppm leap-smear -> interior exceeds exterior!
+        leap_step = lab.navidson_survey(
+            mono_delta_ns=10_000_000_000,
+            claimed_delta_ns=9_000_000_000,
+            tolerance_ns=50_000_000,
+        )
+        self.assertTrue(leap_step.anomaly)
+        self.assertEqual(leap_step.discrepancy_ns, 1_000_000_000)
+        self.assertGreaterEqual(leap_step.five_eighths_ratio, NAVIDSON_FIVE_EIGHTHS)
+
+        smear_1h = lab.navidson_survey(
+            mono_delta_ns=3_600_000_000_000,
+            claimed_delta_ns=3_599_958_333_333,  # ~41.67 ms 24h-smear drag (> 5/8 of 50 ms)
+            tolerance_ns=50_000_000,
+        )
+        self.assertTrue(smear_1h.anomaly)
+        self.assertGreater(smear_1h.ppm_skew, 11.0)
+
+        # 3. Vanished hallway: zero clock skew, but probe knocks on retired slot-0 doorway at slot 3
+        old_door = lab.slice_for(slot=0, cell_id=0).port
+        hallway = lab.navidson_survey(
+            mono_delta_ns=1_000_000_000,
+            claimed_delta_ns=1_000_000_000,
+            tolerance_ns=50_000_000,
+            current_slot=3,
+            cell_id=0,
+            dst_port=old_door,
+        )
+        self.assertTrue(hallway.vanished_hallway)
+        self.assertTrue(hallway.anomaly)
 
 
 if __name__ == "__main__":

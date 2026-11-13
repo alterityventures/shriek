@@ -20,7 +20,16 @@ from .evolution import (
 )
 from .exosome import Exosome, ThymusGate
 from .germline import CausalEvent, GermlineLedger, ProvenanceError, TamperError
-from .labyrinth import AriadneThread, DyeStamp, LabyrinthEngine, LorenzConstants, LorenzMaelstrom, WallSlice
+from .labyrinth import (
+    NAVIDSON_FIVE_EIGHTHS,
+    AriadneThread,
+    DyeStamp,
+    LabyrinthEngine,
+    LorenzConstants,
+    LorenzMaelstrom,
+    NavidsonSurvey,
+    WallSlice,
+)
 from .manifold import (
     BoundaryWACGAN,
     ManifoldEngine,
@@ -77,6 +86,8 @@ __all__ = [
     "ManifoldEngine",
     "MeshFrame",
     "MicroVAE",
+    "NAVIDSON_FIVE_EIGHTHS",
+    "NavidsonSurvey",
     "OrganCapability",
     "OrganismConfig",
     "PlasticityMode",

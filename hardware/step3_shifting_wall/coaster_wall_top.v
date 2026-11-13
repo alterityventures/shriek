@@ -19,6 +19,7 @@ module coaster_wall_top #(
     input  wire [63:0] beta_fp,
     input  wire        pkt_valid,
     input  wire [15:0] dst_port,
+    input  wire        force_rotate,
     output wire        wire_armed,
     output reg  [63:0] mono_tick,
     output reg  [31:0] epoch_slot,
@@ -195,7 +196,7 @@ module coaster_wall_top #(
                     epoch_timer <= 64'd0;
                 end
             end else begin
-                if (epoch_timer == EPOCH_TICKS - 64'd1) begin
+                if ((epoch_timer == EPOCH_TICKS - 64'd1) || force_rotate) begin
                     // Atomic 1-cycle conveyor shift — zero dropped frames!
                     retired_port  <= grace_port;
                     grace_port    <= active_port;
