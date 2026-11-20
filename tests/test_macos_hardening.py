@@ -24,6 +24,7 @@ from defsec.macos.pfwall import (
     parse_ip_list,
     parse_port_list,
     render_captive_portal_ruleset,
+    render_dhcp_hold_ruleset,
     render_panic_ruleset,
     render_pf_ruleset,
     syntax_check_pf,
@@ -55,7 +56,7 @@ class TestMacOSPFWall(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_ip_list("999.1.1.1")
 
-    def test_default_deny_ruleset_blocks_apple_anchors_ipv6_utun_and_validates_with_pfctl(self) -> None:
+    def test_default_deny_ruleset_blocks_apple_anchors_ipv6_utun_anpi_and_validates_with_pfctl(self) -> None:
         ruleset = render_pf_ruleset(
             iface="en7",
             out_tcp=[22, 53, 443],
@@ -73,6 +74,8 @@ class TestMacOSPFWall(unittest.TestCase):
         self.assertIn("block drop log quick inet6 all", ruleset)
         self.assertIn("utun0", ruleset)
         self.assertIn("awdl0", ruleset)
+        self.assertIn("anpi0", ruleset)
+        self.assertIn("anpi1", ruleset)
         self.assertIn("table <shriek_dns> const { 9.9.9.9, 1.1.1.1 }", ruleset)
         self.assertIn("port { 22, 443 } flags any keep state", ruleset)
         self.assertNotIn("pass in quick on $wan_if inet proto tcp", ruleset)
@@ -83,6 +86,37 @@ class TestMacOSPFWall(unittest.TestCase):
 
         ok_panic, detail_panic = syntax_check_pf(render_panic_ruleset())
         self.assertTrue(ok_panic, msg=f"pfctl -nf rejected panic ruleset: {detail_panic}")
+
+        hold = render_dhcp_hold_ruleset(allow_wifi=False, wifi_ifaces={"en0"})
+        self.assertIn("en0", hold)
+        self.assertIn("anpi0", hold)
+        self.assertIn("port 67", hold)
+        ok_hold, detail_hold = syntax_check_pf(hold)
+        self.assertTrue(ok_hold, msg=f"pfctl -nf rejected DHCP hold ruleset: {detail_hold}")
+
+    def test_self_hosted_wireguard_and_quic_exit_profile_validates_with_pfctl(self) -> None:
+        with self.assertRaises(ValueError):
+            render_pf_ruleset(iface="en5", profile="wireguard", out_tcp=[443], out_udp=[53])
+
+        wg_quic = render_pf_ruleset(
+            iface="en5",
+            profile="wireguard",
+            vpn_peers=["34.76.10.20"],
+            vpn_udp_ports=[443],
+            out_tcp=[22, 53, 443],
+            out_udp=[53, 123, 443],
+            dns_servers=["9.9.9.9"],
+        )
+        self.assertIn("# Profile                 : wireguard", wg_quic)
+        self.assertNotIn('anchor "mullvad"', wg_quic)
+        self.assertNotIn("10.64.0.1", wg_quic)
+        self.assertIn("table <shriek_vpn_peers> const { 34.76.10.20 }", wg_quic)
+        self.assertIn(
+            "pass out quick on $wan_if inet proto udp from ($wan_if) to <shriek_vpn_peers> port 443 keep state",
+            wg_quic,
+        )
+        ok, msg = syntax_check_pf(wg_quic)
+        self.assertTrue(ok, msg=f"pfctl -nf rejected wireguard ruleset: {msg}")
 
     def test_inbound_ssh_flag_renders_and_validates_with_pfctl(self) -> None:
         ruleset = render_pf_ruleset(
@@ -95,7 +129,7 @@ class TestMacOSPFWall(unittest.TestCase):
         ok, detail = syntax_check_pf(ruleset)
         self.assertTrue(ok, msg=f"pfctl -nf rejected inbound-22 ruleset: {detail}")
 
-    def test_dynamic_physical_uplink_roaming_ignores_utun_and_wifi_when_wired_only(self) -> None:
+    def test_dynamic_physical_uplink_roaming_and_pre_dhcp_carrier_detection(self) -> None:
         hwports = (
             "Hardware Port: Ethernet Adapter (en3)\nDevice: en3\n\n"
             "Hardware Port: USB 10/100/1G/2.5G LAN\nDevice: en5\n\n"
@@ -103,7 +137,7 @@ class TestMacOSPFWall(unittest.TestCase):
         )
         self.assertEqual(discover_wifi_ifaces(hwports_output=hwports), {"en0"})
 
-        # Mullvad VPN owns unscoped default route via utun4 while Ethernet dongle moved to en5:
+        # Tunnel owns unscoped default route via utun4 while Ethernet dongle moved to en5:
         route_vpn = "   route to: default\n  interface: utun4\n"
         netstat_vpn = (
             "Destination        Gateway            Flags               Netif Expire\n"
@@ -141,6 +175,25 @@ class TestMacOSPFWall(unittest.TestCase):
                 scutil_output="",
                 hwports_output=hwports,
             )
+        )
+
+        # Pre-DHCP hotplug: USB Ethernet en5 has carrier (`status: active`) before DHCP assigns a route
+        pre_dhcp_if = (
+            "anpi0: flags=8863<UP>\n\tstatus: inactive\n"
+            "en0: flags=8863<UP>\n\tstatus: active\n"
+            "en5: flags=8863<UP>\n\tstatus: active\n"
+        )
+        self.assertEqual(
+            detect_default_route_iface(
+                prefer_wired=True,
+                allow_wifi=True,
+                route_output="",
+                netstat_output="",
+                scutil_output="",
+                hwports_output=hwports,
+                ifconfig_output=pre_dhcp_if,
+            ),
+            "en5",
         )
 
     def test_mullvad_openbsd_killswitch_profiles_validate_with_pfctl(self) -> None:
@@ -307,7 +360,7 @@ class TestMacOSPFWall(unittest.TestCase):
             ok_hotel, msg_hotel = syntax_check_pf(hotel_rules)
             self.assertTrue(ok_hotel, msg=f"pfctl -nf rejected hotel ruleset: {msg_hotel}")
 
-        # Also validate live host Mullvad relays.json (5,000+ endpoints) if installed on this machine
+        # Also validate live host or bootstrap fallback when relays.json is uninstalled
         live_hotel = render_pf_ruleset(
             iface="en0",
             profile="hotel",
@@ -316,7 +369,7 @@ class TestMacOSPFWall(unittest.TestCase):
             dns_servers=["10.64.0.1", "100.64.0.0/26"],
         )
         ok_live, msg_live = syntax_check_pf(live_hotel)
-        self.assertTrue(ok_live, msg=f"pfctl -nf rejected live 5k-IP hotel ruleset: {msg_live}")
+        self.assertTrue(ok_live, msg=f"pfctl -nf rejected hotel ruleset: {msg_live}")
 
         # Verify DHCP TunnelVision (Option 121) & WPAD (Option 252) anomaly detector
         poisoned_dhcp = (
@@ -514,6 +567,7 @@ class TestMacOSXPCServiceCatalog(unittest.TestCase):
             "\tinet6 ::1 prefixlen 128\n"
             "gif0: flags=8010<POINTOPOINT,MULTICAST> mtu 1280\n"
             "stf0: flags=0<> mtu 1280\n"
+            "anpi0: flags=8822<BROADCAST,SMART,SIMPLEX,MULTICAST> mtu 1500\n"
             "en0: flags=8822<BROADCAST,SMART,SIMPLEX,MULTICAST> mtu 1500\n"
             "awdl0: flags=8822<BROADCAST,SMART,SIMPLEX,MULTICAST> mtu 1500\n"
             "llw0: flags=8822<BROADCAST,SMART,SIMPLEX,MULTICAST> mtu 1500\n"

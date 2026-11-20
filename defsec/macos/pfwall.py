@@ -9,19 +9,20 @@ kernel packet filter:
   - Zero Apple `com.apple/*` anchors: system XPC daemons (`rapportd`, `replicatord`,
     `sharingd`, `AirPlayXPCHelper`, `cloudd`) cannot inject dynamic hole-punch rules.
   - Covert, mesh & VPN tunnel interfaces killed unconditionally (`quick`):
-    `awdl0`, `llw0`, `ap1`, `gif0`, `stf0`, `bridge0`, and `utun0`..`utun15` dropped
-    unless explicitly permitted via `--allow-utun` or `--allow-awdl`.
+    `awdl0`, `llw0`, `ap1`, `gif0`, `stf0`, `bridge0`, `anpi0`, `anpi1`, and
+    `utun0`..`utun15` dropped unless explicitly permitted via `--allow-utun` or `--allow-awdl`.
   - IPv6 killed unconditionally (`block drop quick inet6 all`) unless `--allow-ipv6`
     is passed, sealing link-local `fe80::%utun*` default-route leaks.
   - Only ports explicitly requested by flag (`--out-tcp`, `--out-udp`, `--in-tcp`,
     `--in-udp`, plus DHCP lease renewal unless `--no-dhcp`) are opened on the dynamically
-    resolved physical Ethernet uplink (`--iface auto-wired` or `--iface auto`), which
-    automatically tracks USB-C/Thunderbolt port changes (`en3`, `en4`, `en5`, `en7`, `en8`, ...)
-    via `SystemConfiguration` `WatchPaths` without ever mistaking a VPN `utun*` for WAN.
-  - Supports `--profile mullvad` for an OpenBSD-style kernel WireGuard kill-switch:
-    physical `$wan_if` is locked strictly to DHCPv4 + Mullvad WireGuard transport while
-    inner traffic is filtered statefully across `utun0..utun15`.
-  - 60-second deadman auto-rollback on `apply` prevents accidental network lockout.
+    resolved physical uplink (`--iface auto` or `--iface auto-wired`), which tracks
+    USB-C/Thunderbolt port changes (`en3`..`en9`) and link carrier (`status: active`)
+    without DHCP chicken-and-egg deadlocks or mistaking a VPN `utun*` for WAN.
+  - Supports `--profile wireguard` for a clean, zero-daemon OpenBSD-style kill-switch
+    pinned to your own exit IP(s) (e.g. GCP/AWS WireGuard or QUIC/UDP-443 tunnel), plus
+    legacy `--profile mullvad` / `hotel`.
+  - 60-second deadman auto-rollback on `apply` prevents accidental network lockout, and
+    `down` pauses `org.shriek.pfwall` so it never re-locks behind your back.
 """
 from __future__ import annotations
 
@@ -57,6 +58,8 @@ MESH_AND_LEGACY_TUNNEL_IFACES = (
     "gif0",
     "stf0",
     "bridge0",
+    "anpi0",
+    "anpi1",
 )
 
 DEFAULT_TUNNEL_AND_MESH_IFACES = MESH_AND_LEGACY_TUNNEL_IFACES + UTUN_IFACES
@@ -153,6 +156,7 @@ ETC_PF_CONF = Path("/etc/pf.conf")
 ETC_SHRIEK_PF_CONF = Path("/etc/pf.shriek.conf")
 ETC_SHRIEK_PF_STATE = Path("/etc/shriek-pf-policy.json")
 DEADMAN_PID_FILE = Path("/var/run/shriek-pf-deadman.pid")
+DISABLED_SENTINEL_FILE = Path("/var/run/shriek-pf-disabled")
 CAPTIVE_UNTIL_FILE = Path("/var/run/shriek-pf-captive.until")
 CAPTIVE_CONF_FILE = Path("/var/run/shriek-pf-captive.conf")
 BACKUP_PF_CONF = Path("/etc/pf.conf.pre-shriek.backup")
@@ -247,6 +251,21 @@ def discover_wifi_ifaces(hwports_output: str | None = None) -> set[str]:
     return wifi_devs
 
 
+def _discover_active_link_ifaces(ifconfig_output: str) -> list[str]:
+    """Parse `ifconfig -a` for physical `en*` interfaces with `status: active` (carrier up, pre-DHCP)."""
+    active: list[str] = []
+    cur_if: str | None = None
+    for line in ifconfig_output.splitlines():
+        if line and not line[0].isspace() and ":" in line:
+            cand = line.split(":", 1)[0].strip()
+            cur_if = cand if (IFACE_RE.match(cand) and not is_virtual_or_tunnel_iface(cand)) else None
+            continue
+        if cur_if and line.strip() == "status: active":
+            if cur_if not in active:
+                active.append(cur_if)
+    return active
+
+
 def detect_default_route_iface(
     prefer_wired: bool = True,
     allow_wifi: bool = True,
@@ -255,14 +274,18 @@ def detect_default_route_iface(
     netstat_output: str | None = None,
     scutil_output: str | None = None,
     hwports_output: str | None = None,
+    ifconfig_output: str | None = None,
 ) -> str | None:
     """Resolve the active physical uplink `enX` regardless of USB-C/Thunderbolt port index.
 
-    Critically ignores `utun*`, `awdl*`, `llw*`, `bridge*`, etc., so that when a VPN
-    (such as Mullvad WireGuard) owns the unscoped default route via `utunX`, we still
-    resolve the underlying physical Ethernet adapter (`en3`, `en4`, `en5`, `en7`, `en8`, ...)
-    from macOS's interface-scoped default routes (`netstat -rn -f inet`) and `scutil --nwi`.
+    Critically ignores `utun*`, `awdl*`, `llw*`, `bridge*`, `anpi*`, etc., so that when a VPN
+    owns the unscoped default route via `utunX`, we still resolve the underlying physical
+    adapter (`en3`..`en9` or `en0`). Also falls back to `ifconfig -a` `status: active` carrier
+    detection so freshly plugged Ethernet adapters are anchored BEFORE DHCP completes.
     """
+    synthetic_test_mode = (
+        route_output is not None or netstat_output is not None or scutil_output is not None
+    )
     candidates: list[str] = []
 
     def _add_cand(cand: str) -> None:
@@ -334,11 +357,28 @@ def detect_default_route_iface(
         if in_ipv4_section and ": flags" in stripped:
             _add_cand(stripped.split(":", 1)[0])
 
-    if not candidates:
-        return None
-
     wifi_ifaces = discover_wifi_ifaces(hwports_output=hwports_output)
     filtered = [c for c in candidates if allow_wifi or (c not in wifi_ifaces)]
+
+    # Pre-DHCP carrier fallback: if no IPv4 route exists yet, check physical link carrier (`status: active`)
+    if not filtered and (ifconfig_output is not None or not synthetic_test_mode):
+        raw_if = ifconfig_output
+        if raw_if is None:
+            try:
+                if_proc = subprocess.run(
+                    ["/sbin/ifconfig", "-a"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                raw_if = if_proc.stdout if if_proc.returncode == 0 else ""
+            except (OSError, subprocess.TimeoutExpired):
+                raw_if = ""
+        for active_if in _discover_active_link_ifaces(raw_if or ""):
+            _add_cand(active_if)
+        filtered = [c for c in candidates if allow_wifi or (c not in wifi_ifaces)]
+
     if not filtered:
         return None
 
@@ -558,21 +598,32 @@ def render_pf_ruleset(
 ) -> str:
     """Render a standalone default-deny Darwin/OpenBSD `pf.conf` with zero Apple bypass anchors."""
     iface = validate_iface(iface)
-    if profile not in ("direct", "mullvad", "hostile-wifi", "hotel"):
+    if profile not in ("direct", "wireguard", "mullvad", "hostile-wifi", "hotel"):
         raise ValueError(
-            f"Unsupported PF profile {profile!r}; expected 'direct', 'mullvad', 'hostile-wifi', or 'hotel'"
+            f"Unsupported PF profile {profile!r}; expected 'direct', 'wireguard', 'mullvad', 'hostile-wifi', or 'hotel'"
         )
     is_hotel = profile == "hotel"
     is_hostile_wifi = profile in ("hostile-wifi", "hotel")
+    is_wireguard = profile == "wireguard"
     is_mullvad = profile in ("mullvad", "hostile-wifi", "hotel")
+    is_tunnel = is_wireguard or is_mullvad
+
+    vpn_peers = list(vpn_peers or [])
+    if is_wireguard and not vpn_peers:
+        raise ValueError(
+            "Profile 'wireguard' requires explicit --vpn-peers <EXIT_IPV4[,...]> so WAN has zero 'to any' leaks"
+        )
 
     in_tcp = [] if is_hostile_wifi else sorted(set(in_tcp or []))
     in_udp = [] if is_hostile_wifi else sorted(set(in_udp or []))
     out_tcp = sorted(set(out_tcp))
     out_udp = sorted(set(out_udp))
     dns_servers = list(dns_servers or [])
-    vpn_peers = list(vpn_peers or [])
-    default_vpn_udp = [443, 51820] if is_hostile_wifi else ([51820] if is_mullvad else [])
+    default_vpn_udp = (
+        [443, 51820]
+        if (is_hostile_wifi or is_wireguard)
+        else ([51820] if is_mullvad else [])
+    )
     vpn_udp = sorted(set(vpn_udp_ports if vpn_udp_ports is not None else default_vpn_udp))
     vpn_tcp = sorted(
         set(
@@ -596,7 +647,7 @@ def render_pf_ruleset(
     for cand in DEFAULT_TUNNEL_AND_MESH_IFACES:
         if cand == iface:
             continue
-        if (allow_utun or is_mullvad) and cand.startswith("utun"):
+        if (allow_utun or is_tunnel) and cand.startswith("utun"):
             continue
         if allow_awdl and cand in ("awdl0", "llw0", "ap1"):
             continue
@@ -620,8 +671,8 @@ def render_pf_ruleset(
         "# Shriek Default-Deny Kernel PF Ruleset (Standalone — Zero Vendor Anchors)",
         f"# Profile                 : {profile}",
         f"# Active Physical WAN     : {iface} (re-anchored dynamically on port/adapter change)",
-        f"# Outbound TCP Allowed    : {out_tcp or 'NONE'} ({'inside utun' if is_mullvad else 'on WAN'})",
-        f"# Outbound UDP Allowed    : {out_udp or 'NONE'} ({'inside utun' if is_mullvad else 'on WAN'})",
+        f"# Outbound TCP Allowed    : {out_tcp or 'NONE'} ({'inside utun' if is_tunnel else 'on WAN'})",
+        f"# Outbound UDP Allowed    : {out_udp or 'NONE'} ({'inside utun' if is_tunnel else 'on WAN'})",
         f"# Inbound TCP Allowed     : {in_tcp or 'NONE'}",
         f"# Inbound UDP Allowed     : {in_udp or 'NONE'}",
         f"# Pinned DNS Resolvers    : {dns_servers or 'ANY (via port 53 flag)'}",
@@ -647,7 +698,7 @@ def render_pf_ruleset(
         "block drop log all",
         "block return out log on $wan_if all",
     ]
-    if is_mullvad:
+    if is_tunnel:
         lines.append(f"block return out log on {_fmt_pf_set(UTUN_IFACES)} all")
         lines.append(f"block drop in log on {_fmt_pf_set(UTUN_IFACES)} all")
     lines.append("")
@@ -664,7 +715,7 @@ def render_pf_ruleset(
     if blocked_ifaces:
         lines.extend(
             [
-                "# --- Hard-Kill Peer-to-Peer Mesh (AWDL/LLW) & Unapproved Tunnel Interfaces ---",
+                "# --- Hard-Kill Peer-to-Peer Mesh (AWDL/LLW/ANPI) & Unapproved Tunnel Interfaces ---",
                 f"block drop log quick on {_fmt_pf_set(blocked_ifaces)} all",
                 "",
             ]
@@ -719,65 +770,77 @@ def render_pf_ruleset(
         lines.append("block drop in log quick on $wan_if from <shriek_bogon_mcast> to any")
     lines.append("")
 
-    if is_mullvad:
-        # OpenBSD-style WireGuard kill-switch: physical $wan_if ONLY passes outer VPN transport
-        lines.append("# --- OpenBSD Kill-Switch: Physical WAN Locked Exclusively to Mullvad Transport ---")
-        if hotel_tables is not None:
-            lines.append(
-                f"# Worst-Case Hotel Radix Pinning (source: {Path(str(hotel_tables['source'])).name}, "
-                f"wg={len(hotel_tables['wg_peers'])}, quic={len(hotel_tables['quic_peers'])}, tcp={len(hotel_tables['tcp_peers'])})"
-            )
-            lines.append(
-                "# Zero 'to any' WAN rules: defeats TunnelVision (CVE-2024-3661 Option 121) & QUIC UDP/443 migration leaks"
-            )
-            if hotel_tables["wg_peers"]:
-                lines.append(
-                    "table <shriek_wg_peers> const { " + ", ".join(hotel_tables["wg_peers"]) + " }"
-                )
-                wg_ports_expr = (
-                    _fmt_pf_set(vpn_udp)
-                    if vpn_udp_ports is not None
-                    else _fmt_pf_set(hotel_tables["wg_port_specs"])
-                )
-                lines.append(
-                    f"pass out quick on $wan_if inet proto udp from ($wan_if) to <shriek_wg_peers> port {wg_ports_expr} keep state"
-                )
-            if hotel_tables["quic_peers"] and (vpn_udp_ports is None or 443 in vpn_udp):
-                lines.append(
-                    "table <shriek_quic_peers> const { " + ", ".join(hotel_tables["quic_peers"]) + " }"
-                )
-                lines.append(
-                    "pass out quick on $wan_if inet proto udp from ($wan_if) to <shriek_quic_peers> port 443 keep state"
-                )
-            if hotel_tables["tcp_peers"]:
-                tcp_ports_expr = (
-                    _fmt_pf_set(vpn_tcp)
-                    if vpn_tcp_ports is not None
-                    else _fmt_pf_set(DEFAULT_MULLVAD_TCP_PORTS)
-                )
-                lines.append(
-                    "table <shriek_tcp_peers> const { " + ", ".join(hotel_tables["tcp_peers"]) + " }"
-                )
-                lines.append(
-                    f"pass out quick on $wan_if inet proto tcp from ($wan_if) to <shriek_tcp_peers> port {tcp_ports_expr} user root flags any keep state"
-                )
-        else:
-            peer_target = "any"
-            if vpn_peers:
-                lines.append("table <shriek_vpn_peers> const { " + ", ".join(vpn_peers) + " }")
-                peer_target = "<shriek_vpn_peers>"
+    if is_tunnel:
+        # OpenBSD-style WireGuard / QUIC tunnel kill-switch: physical $wan_if ONLY passes outer tunnel transport
+        if is_wireguard:
+            lines.append("# --- OpenBSD Kill-Switch: Physical WAN Locked Exclusively to Self-Hosted Exit Peer(s) ---")
+            lines.append("table <shriek_vpn_peers> const { " + ", ".join(vpn_peers) + " }")
             if vpn_udp:
                 lines.append(
-                    f"pass out quick on $wan_if inet proto udp from ($wan_if) to {peer_target} port {_fmt_pf_set(vpn_udp)} keep state"
+                    f"pass out quick on $wan_if inet proto udp from ($wan_if) to <shriek_vpn_peers> port {_fmt_pf_set(vpn_udp)} keep state"
                 )
             if vpn_tcp:
                 lines.append(
-                    f"pass out quick on $wan_if inet proto tcp from ($wan_if) to {peer_target} port {_fmt_pf_set(vpn_tcp)} user root flags any keep state"
+                    f"pass out quick on $wan_if inet proto tcp from ($wan_if) to <shriek_vpn_peers> port {_fmt_pf_set(vpn_tcp)} flags any keep state"
                 )
+        else:
+            lines.append("# --- OpenBSD Kill-Switch: Physical WAN Locked Exclusively to Mullvad Transport ---")
+            if hotel_tables is not None:
+                lines.append(
+                    f"# Worst-Case Hotel Radix Pinning (source: {Path(str(hotel_tables['source'])).name}, "
+                    f"wg={len(hotel_tables['wg_peers'])}, quic={len(hotel_tables['quic_peers'])}, tcp={len(hotel_tables['tcp_peers'])})"
+                )
+                lines.append(
+                    "# Zero 'to any' WAN rules: defeats TunnelVision (CVE-2024-3661 Option 121) & QUIC UDP/443 migration leaks"
+                )
+                if hotel_tables["wg_peers"]:
+                    lines.append(
+                        "table <shriek_wg_peers> const { " + ", ".join(hotel_tables["wg_peers"]) + " }"
+                    )
+                    wg_ports_expr = (
+                        _fmt_pf_set(vpn_udp)
+                        if vpn_udp_ports is not None
+                        else _fmt_pf_set(hotel_tables["wg_port_specs"])
+                    )
+                    lines.append(
+                        f"pass out quick on $wan_if inet proto udp from ($wan_if) to <shriek_wg_peers> port {wg_ports_expr} keep state"
+                    )
+                if hotel_tables["quic_peers"] and (vpn_udp_ports is None or 443 in vpn_udp):
+                    lines.append(
+                        "table <shriek_quic_peers> const { " + ", ".join(hotel_tables["quic_peers"]) + " }"
+                    )
+                    lines.append(
+                        "pass out quick on $wan_if inet proto udp from ($wan_if) to <shriek_quic_peers> port 443 keep state"
+                    )
+                if hotel_tables["tcp_peers"]:
+                    tcp_ports_expr = (
+                        _fmt_pf_set(vpn_tcp)
+                        if vpn_tcp_ports is not None
+                        else _fmt_pf_set(DEFAULT_MULLVAD_TCP_PORTS)
+                    )
+                    lines.append(
+                        "table <shriek_tcp_peers> const { " + ", ".join(hotel_tables["tcp_peers"]) + " }"
+                    )
+                    lines.append(
+                        f"pass out quick on $wan_if inet proto tcp from ($wan_if) to <shriek_tcp_peers> port {tcp_ports_expr} user root flags any keep state"
+                    )
+            else:
+                peer_target = "any"
+                if vpn_peers:
+                    lines.append("table <shriek_vpn_peers> const { " + ", ".join(vpn_peers) + " }")
+                    peer_target = "<shriek_vpn_peers>"
+                if vpn_udp:
+                    lines.append(
+                        f"pass out quick on $wan_if inet proto udp from ($wan_if) to {peer_target} port {_fmt_pf_set(vpn_udp)} keep state"
+                    )
+                if vpn_tcp:
+                    lines.append(
+                        f"pass out quick on $wan_if inet proto tcp from ($wan_if) to {peer_target} port {_fmt_pf_set(vpn_tcp)} user root flags any keep state"
+                    )
         lines.append("")
 
         utun_set = _fmt_pf_set(UTUN_IFACES)
-        lines.append("# --- Inner Mullvad Tunnel Egress Policy (utun0..utun15) ---")
+        lines.append("# --- Inner Tunnel Egress Policy (utun0..utun15) ---")
         if is_hotel:
             inner_bogon = [
                 "0.0.0.0/8",
@@ -804,13 +867,14 @@ def render_pf_ruleset(
                     f"block return out log quick on {utun_set} inet from any to <shriek_inner_bogon>",
                 ]
             )
-        lines.extend(
-            [
-                "# Allow Mullvad Post-Quantum (ML-KEM + McEliece) PSK handshake to internal tunnel gateway",
-                f"pass out quick on {utun_set} inet proto tcp from any to 10.64.0.1 port 1337 flags any keep state",
-                "",
-            ]
-        )
+        if is_mullvad:
+            lines.extend(
+                [
+                    "# Allow Mullvad Post-Quantum (ML-KEM + McEliece) PSK handshake to internal tunnel gateway",
+                    f"pass out quick on {utun_set} inet proto tcp from any to 10.64.0.1 port 1337 flags any keep state",
+                    "",
+                ]
+            )
         if dns_servers and (pinned_dns_udp or pinned_dns_tcp):
             lines.append("table <shriek_dns> const { " + ", ".join(dns_servers) + " }")
             if pinned_dns_udp:
@@ -926,6 +990,31 @@ def render_panic_ruleset() -> str:
     )
 
 
+def render_dhcp_hold_ruleset(
+    allow_wifi: bool = False,
+    wifi_ifaces: set[str] | None = None,
+) -> str:
+    """Link-wait hold ruleset: blocks 100% of data traffic while allowing DHCPv4 lease acquisition on physical NICs."""
+    blocked = list(DEFAULT_TUNNEL_AND_MESH_IFACES)
+    if not allow_wifi:
+        for wdev in sorted(wifi_ifaces if wifi_ifaces is not None else discover_wifi_ifaces()):
+            if wdev not in blocked:
+                blocked.append(wdev)
+    return "\n".join(
+        [
+            "# Shriek LINK-WAIT HOLD — Zero Data Traffic; DHCPv4 Bootstrap Permitted on Physical NICs",
+            "set block-policy drop",
+            "set skip on lo0",
+            "block drop log all",
+            "block drop log quick inet6 all",
+            f"block drop log quick on {_fmt_pf_set(blocked)} all",
+            "pass out quick inet proto udp from any port 68 to any port 67 keep state",
+            "pass in quick inet proto udp from any port 67 to any port 68 keep state",
+            "",
+        ]
+    )
+
+
 def render_captive_portal_ruleset(iface: str) -> str:
     """Short-lived captive-portal login ruleset: DHCP + DNS + HTTP/HTTPS outbound only, zero inbound."""
     iface = validate_iface(iface)
@@ -934,7 +1023,7 @@ def render_captive_portal_ruleset(iface: str) -> str:
         [
             "# ============================================================================",
             f"# Shriek TIME-BOXED CAPTIVE PORTAL AUTH WINDOW on {iface}",
-            "# Automatically expires and snaps back to hostile-wifi Mullvad kill-switch.",
+            "# Automatically expires and snaps back to enforced PF policy.",
             "# ============================================================================",
             f'wan_if = "{iface}"',
             "set block-policy drop",
@@ -1066,6 +1155,7 @@ def apply_kernel_hardening(
     allow_ipv6: bool = False,
     allow_awdl: bool = False,
     active_wan_iface: str | None = None,
+    iface_mode: str = "auto-wired",
 ) -> list[str]:
     """Read-before-write idempotent kernel/interface hardening (zero `SCPreferences` churn when steady)."""
     actions: list[str] = []
@@ -1113,7 +1203,7 @@ def apply_kernel_hardening(
             if rc == 0:
                 actions.append(f"ifconfig_down:{ifname}")
 
-    # Down then destroy dynamic bridge0 cloner if present; down legacy gif0/stf0 pseudo-devices only if UP
+    # Down then destroy dynamic bridge0 cloner if present; down legacy gif0/stf0 & internal anpi0/anpi1 if UP
     if "bridge0" != active_wan_iface and "bridge0" in if_flags:
         _down_if_up("bridge0")
         rc_b = subprocess.run(
@@ -1122,7 +1212,7 @@ def apply_kernel_hardening(
         if rc_b == 0:
             actions.append("ifconfig_destroy:bridge0")
 
-    for tunnel_if in ("gif0", "stf0"):
+    for tunnel_if in ("gif0", "stf0", "anpi0", "anpi1"):
         if tunnel_if != active_wan_iface:
             _down_if_up(tunnel_if)
 
@@ -1158,15 +1248,14 @@ def apply_kernel_hardening(
         if rc_rm == 0:
             actions.append("remove_service:Thunderbolt Bridge")
 
-    # Keep Thunderbolt bridge member ports (en1, en2) and idle companion ports (en3, en4) administratively down
-    for idle_if in ("en1", "en2", "en3", "en4"):
-        if active_wan_iface and idle_if != active_wan_iface:
-            _down_if_up(idle_if)
-        elif not active_wan_iface and idle_if in ("en1", "en2"):
-            _down_if_up(idle_if)
+    # Keep only Thunderbolt Bridge member ports (en1, en2) administratively down; never down en3..en9
+    # so USB-C / USB4 Ethernet adapters enumerating on any port can detect carrier and DHCP cleanly.
+    for tb_if in ("en1", "en2"):
+        if tb_if != active_wan_iface:
+            _down_if_up(tb_if)
 
-    # When operating on a wired Ethernet uplink, ensure Wi-Fi enX also drops its UP flag (only probe if another en* is UP)
-    if active_wan_iface:
+    # Only force Wi-Fi enX down in strict wired-only mode ('auto-wired'); in 'auto' mode leave Wi-Fi ready for fallback
+    if active_wan_iface and iface_mode == "auto-wired":
         other_up_en = [
             ifn
             for ifn, fl in if_flags.items()
@@ -1277,7 +1366,7 @@ def open_captive_portal_window(seconds: int = 90) -> dict[str, Any]:
     if not ok:
         raise ValueError(f"Captive PF syntax check failed:\n{err}")
 
-    apply_kernel_hardening(allow_ipv6=False, allow_awdl=False)
+    apply_kernel_hardening(allow_ipv6=False, allow_awdl=False, iface_mode="auto")
     CAPTIVE_CONF_FILE.write_text(ruleset, encoding="utf-8")
     os.chmod(CAPTIVE_CONF_FILE, 0o600)
     until_epoch = time.time() + seconds
@@ -1326,6 +1415,8 @@ def apply_ruleset(
     flush_states: bool = False,
 ) -> dict[str, Any]:
     _require_root()
+    was_disabled = DISABLED_SENTINEL_FILE.is_file()
+    DISABLED_SENTINEL_FILE.unlink(missing_ok=True)
     CAPTIVE_UNTIL_FILE.unlink(missing_ok=True)
     CAPTIVE_CONF_FILE.unlink(missing_ok=True)
     ok, err = syntax_check_pf(ruleset_text)
@@ -1336,6 +1427,7 @@ def apply_ruleset(
         allow_ipv6=bool(policy_meta.get("allow_ipv6", False)),
         allow_awdl=bool(policy_meta.get("allow_awdl", False)),
         active_wan_iface=policy_meta.get("resolved_iface"),
+        iface_mode=str(policy_meta.get("iface_mode", "auto-wired")),
     )
 
     # Preserve a clean backup of /etc/pf.conf if none exists yet (prefer valid stock backup if /etc/pf.conf was corrupted)
@@ -1387,6 +1479,13 @@ def apply_ruleset(
         # Flush states on blocked tunnel interfaces or wholesale if requested
         subprocess.run(["/sbin/pfctl", "-F", "states"], capture_output=True, text=True, check=False)
 
+    if was_disabled and confirm_within <= 0 and LAUNCHD_PLIST_PATH.is_file():
+        subprocess.run(
+            ["/bin/launchctl", "bootstrap", "system", str(LAUNCHD_PLIST_PATH)],
+            capture_output=True,
+            check=False,
+        )
+
     deadman_pid: int | None = None
     if confirm_within > 0 and BACKUP_PF_CONF.exists():
         deadman_pid = _arm_deadman(confirm_within, BACKUP_PF_CONF)
@@ -1402,6 +1501,8 @@ def apply_ruleset(
 def ensure_boot_policy() -> dict[str, Any]:
     """Idempotent LaunchDaemon entrypoint: re-anchors PF immediately if physical `enX` changed or PF drifted."""
     _require_root()
+    if DISABLED_SENTINEL_FILE.is_file():
+        return {"status": "DISABLED_BY_OPERATOR"}
     if not ETC_SHRIEK_PF_STATE.is_file():
         return {"status": "NO_POLICY_FILE"}
 
@@ -1425,18 +1526,19 @@ def ensure_boot_policy() -> dict[str, Any]:
         allow_ipv6=bool(meta.get("allow_ipv6", False)),
         allow_awdl=bool(meta.get("allow_awdl", False)),
         active_wan_iface=iface,
+        iface_mode=iface_cfg,
     )
-    if not iface and iface_cfg == "auto" and meta.get("profile") in ("hostile-wifi", "hotel"):
-        # Keep hotel/hostile-wifi armed on en0 prior to AP association so DHCP works with zero pre-join exposure
+    if not iface and iface_cfg == "auto":
+        # Pre-arm Wi-Fi en0 across ALL profiles when unplugged so joining an AP gets DHCP cleanly
         wifi_devs = sorted(discover_wifi_ifaces())
         iface = wifi_devs[0] if wifi_devs else "en0"
     if not iface:
-        # No active physical route yet (e.g. Ethernet unplugged in auto-wired mode) -> enforce fail-closed panic drop until link appears
-        panic_txt = render_panic_ruleset()
-        ETC_SHRIEK_PF_CONF.write_text(panic_txt, encoding="utf-8")
+        # Wired-only mode with cable unplugged: block all data traffic while permitting DHCPv4 bootstrap on hotplug
+        hold_txt = render_dhcp_hold_ruleset(allow_wifi=False)
+        ETC_SHRIEK_PF_CONF.write_text(hold_txt, encoding="utf-8")
         subprocess.run(["/sbin/pfctl", "-f", str(ETC_SHRIEK_PF_CONF)], capture_output=True, check=False)
         subprocess.run(["/sbin/pfctl", "-e"], capture_output=True, check=False)
-        return {"status": "NO_ROUTE_PANIC_HOLD", "iface_mode": iface_cfg}
+        return {"status": "NO_ROUTE_DHCP_HOLD", "iface_mode": iface_cfg}
 
     dhcp_check = inspect_dhcp_anomalies(iface)
     if dhcp_check["anomalies"]:
@@ -1491,6 +1593,7 @@ def ensure_boot_policy() -> dict[str, Any]:
 def install_launchdaemon() -> dict[str, Any]:
     """Install a root:wheel-owned LaunchDaemon (`org.shriek.pfwall`) with hotplug `WatchPaths`."""
     _require_root()
+    DISABLED_SENTINEL_FILE.unlink(missing_ok=True)
     INSTALLED_BIN_PATH.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(Path(__file__).resolve(), INSTALLED_BIN_PATH)
     os.chown(INSTALLED_BIN_PATH, 0, 0)
@@ -1503,6 +1606,14 @@ def install_launchdaemon() -> dict[str, Any]:
             daemon_log.write_text("\n".join(tail_lines) + "\n", encoding="utf-8")
     except OSError:
         pass
+
+    watch_paths = [
+        "/Library/Preferences/SystemConfiguration",
+        "/private/var/run/resolv.conf",
+    ]
+    if Path("/Library/Caches/mullvad-vpn").exists():
+        watch_paths.append("/Library/Caches/mullvad-vpn")
+    watch_xml = "\n".join(f"        <string>{p}</string>" for p in watch_paths)
 
     plist_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1523,9 +1634,7 @@ def install_launchdaemon() -> dict[str, Any]:
     <integer>5</integer>
     <key>WatchPaths</key>
     <array>
-        <string>/Library/Preferences/SystemConfiguration</string>
-        <string>/private/var/run/resolv.conf</string>
-        <string>/Library/Caches/mullvad-vpn</string>
+{watch_xml}
     </array>
     <key>StartInterval</key>
     <integer>60</integer>
@@ -1554,6 +1663,7 @@ def install_launchdaemon() -> dict[str, Any]:
         "status": "INSTALLED",
         "binary": str(INSTALLED_BIN_PATH),
         "plist": str(LAUNCHD_PLIST_PATH),
+        "watch_paths": watch_paths,
     }
 
 
@@ -1649,7 +1759,7 @@ def activate_hotel_lockdown(
         )
         subprocess.run(["/usr/bin/killall", "-HUP", "bluetoothd"], capture_output=True, check=False)
 
-    apply_kernel_hardening(allow_ipv6=False, allow_awdl=False)
+    apply_kernel_hardening(allow_ipv6=False, allow_awdl=False, iface_mode="auto")
 
     # 2. Sync Mullvad daemon to lockdown + IPv4 + PQ + anti-censorship=auto + DNS content blockers
     mullvad_synced = _sync_mullvad_worst_case_settings(
@@ -1766,7 +1876,7 @@ def deactivate_hotel_lockdown(
             check=False,
         )
     subprocess.run([ns_bin, "-setairportpower", wifi_dev, "off"], capture_output=True, check=False)
-    apply_kernel_hardening(allow_ipv6=False, allow_awdl=False)
+    apply_kernel_hardening(allow_ipv6=False, allow_awdl=False, iface_mode="auto-wired")
 
     if restore_bluetooth:
         subprocess.run(
@@ -1790,7 +1900,7 @@ def deactivate_hotel_lockdown(
     wired_iface = resolve_iface_mode("auto-wired")
     meta = {
         "iface_mode": "auto-wired",
-        "resolved_iface": wired_iface or "NONE_PANIC_HOLD",
+        "resolved_iface": wired_iface or "NONE_DHCP_HOLD",
         "profile": "mullvad",
         "relay_country": "",
         "vpn_peers": [],
@@ -1822,14 +1932,14 @@ def deactivate_hotel_lockdown(
         mode_state = "WIRED_MULLVAD_RESTORED"
         sha = apply_res["ruleset_sha256"]
     else:
-        # Unplugged in hotel lobby: write wired-only policy & hold in total airgap until Ethernet is plugged in
+        # Unplugged: write wired-only policy & hold in DHCP-only link wait until Ethernet is plugged in
         CAPTIVE_UNTIL_FILE.unlink(missing_ok=True)
         CAPTIVE_CONF_FILE.unlink(missing_ok=True)
-        panic_txt = render_panic_ruleset()
-        sha = hashlib.sha256(panic_txt.encode("utf-8")).hexdigest()
-        ETC_SHRIEK_PF_CONF.write_text(panic_txt, encoding="utf-8")
+        hold_txt = render_dhcp_hold_ruleset(allow_wifi=False)
+        sha = hashlib.sha256(hold_txt.encode("utf-8")).hexdigest()
+        ETC_SHRIEK_PF_CONF.write_text(hold_txt, encoding="utf-8")
         os.chmod(ETC_SHRIEK_PF_CONF, 0o600)
-        ETC_PF_CONF.write_text(panic_txt, encoding="utf-8")
+        ETC_PF_CONF.write_text(hold_txt, encoding="utf-8")
         os.chmod(ETC_PF_CONF, 0o644)
         policy_record = {
             "schema": SCHEMA_VERSION,
@@ -1844,7 +1954,7 @@ def deactivate_hotel_lockdown(
         subprocess.run(["/sbin/pfctl", "-f", str(ETC_SHRIEK_PF_CONF)], capture_output=True, check=False)
         subprocess.run(["/sbin/pfctl", "-e"], capture_output=True, check=False)
         subprocess.run(["/sbin/pfctl", "-F", "states"], capture_output=True, check=False)
-        mode_state = "AIRGAP_HOLD_AWAITING_WIRED_ETHERNET"
+        mode_state = "DHCP_HOLD_AWAITING_WIRED_ETHERNET"
 
     daemon_res = install_launchdaemon()
     return {
@@ -1876,6 +1986,7 @@ def get_status() -> dict[str, Any]:
         "wifi_ifaces": wifi_ifaces,
         "dhcp_inspection": dhcp_report,
         "deadman_armed": DEADMAN_PID_FILE.is_file(),
+        "disabled_by_operator": DISABLED_SENTINEL_FILE.is_file(),
         "captive_window_active": CAPTIVE_UNTIL_FILE.is_file(),
         "saved_policy": saved_policy,
         "pf_info_head": "\n".join(info_proc.stdout.splitlines()[:8]),
@@ -1887,21 +1998,22 @@ def get_status() -> dict[str, Any]:
 def _add_policy_flags(sub: argparse.ArgumentParser) -> None:
     sub.add_argument(
         "--iface",
-        default="auto-wired",
+        default="auto",
         help=(
-            "Physical uplink mode: 'auto-wired' (default: any active wired Ethernet enX, never Wi-Fi/utun), "
-            "'auto' (prefer wired enX, fall back to Wi-Fi if enabled), or explicit enX"
+            "Physical uplink mode: 'auto' (default: prefer any wired Ethernet enX, fall back to Wi-Fi en0), "
+            "'auto-wired' (strict wired Ethernet enX only, never Wi-Fi), or explicit enX"
         ),
     )
     sub.add_argument(
         "--profile",
-        choices=["direct", "mullvad", "hostile-wifi", "hotel"],
+        choices=["direct", "wireguard", "mullvad", "hostile-wifi", "hotel"],
         default="direct",
         help=(
             "Firewall profile: 'direct' (WAN egress whitelist), "
-            "'mullvad' (OpenBSD WireGuard kill-switch), "
+            "'wireguard' (clean zero-daemon kill-switch pinned to your own GCP/AWS exit --vpn-peers), "
+            "'mullvad' (legacy Mullvad kill-switch), "
             "'hostile-wifi' (zero-LAN public WLAN isolation), or "
-            "'hotel' (Worst-Case Hotel switch: offline Mullvad radix IP pinning + TunnelVision/QUIC/SSRF lockdown)"
+            "'hotel' (Worst-Case Hotel switch)"
         ),
     )
     sub.add_argument(
@@ -1912,17 +2024,17 @@ def _add_policy_flags(sub: argparse.ArgumentParser) -> None:
     sub.add_argument(
         "--vpn-peers",
         default="",
-        help="Mullvad profile: optional comma-separated WireGuard endpoint IPv4s/CIDRs to pin physical WAN to",
+        help="WireGuard/Mullvad profile: comma-separated exit endpoint IPv4s/CIDRs to pin physical WAN to (required for 'wireguard')",
     )
     sub.add_argument(
         "--vpn-udp-ports",
         default="",
-        help="Mullvad profile: comma-separated outer WireGuard UDP ports on physical WAN (default: 51820)",
+        help="WireGuard/Mullvad profile: comma-separated outer UDP ports on physical WAN (default: 443,51820 for wireguard)",
     )
     sub.add_argument(
         "--vpn-tcp-ports",
         default="",
-        help="Mullvad profile: comma-separated outer TCP ports on physical WAN (default: 443 when unpinned, none when --vpn-peers is set)",
+        help="WireGuard/Mullvad profile: comma-separated outer TCP ports on physical WAN (default: none when --vpn-peers is set)",
     )
     sub.add_argument(
         "--out-tcp",
@@ -1947,7 +2059,7 @@ def _add_policy_flags(sub: argparse.ArgumentParser) -> None:
     sub.add_argument(
         "--dns-servers",
         default="",
-        help="Optional comma-separated DNS resolver IPv4s to pin port 53 to (e.g. '10.64.0.1' on Mullvad or '9.9.9.9')",
+        help="Optional comma-separated DNS resolver IPv4s to pin port 53 to (e.g. '9.9.9.9,1.1.1.1' or tunnel resolver)",
     )
     sub.add_argument(
         "--no-dhcp",
@@ -1978,8 +2090,8 @@ def _add_policy_flags(sub: argparse.ArgumentParser) -> None:
 
 def _resolve_policy_from_args(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
     iface = resolve_iface_mode(args.iface)
-    if not iface and args.iface == "auto" and args.profile in ("hostile-wifi", "hotel"):
-        # Allow arming hotel/hostile-wifi BEFORE associating to an untrusted AP (zero pre-join exposure)
+    if not iface and args.iface == "auto":
+        # Allow pre-arming Wi-Fi en0 across ALL profiles BEFORE associating to an AP
         wifi_devs = sorted(discover_wifi_ifaces())
         iface = wifi_devs[0] if wifi_devs else "en0"
     if not iface:
@@ -2118,7 +2230,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     subs.add_parser("install-daemon", help="Install root:wheel LaunchDaemon (/Library/LaunchDaemons/org.shriek.pfwall.plist)")
     subs.add_parser("panic-lock", help="Total non-loopback network cutoff (blocks 100%% of in/out traffic)")
-    subs.add_parser("down", help="Emergency disable PF (`pfctl -d`) and restore backup /etc/pf.conf")
+    subs.add_parser("down", help="Emergency disable PF (`pfctl -d`), pause org.shriek.pfwall, and restore backup /etc/pf.conf")
     subs.add_parser("status", help="Show current interface, active PF rules, and deadman timer status")
 
     args = ap.parse_args(argv)
@@ -2232,10 +2344,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "down":
             _require_root()
             _disarm_deadman()
+            DISABLED_SENTINEL_FILE.write_text(f"{utc_now_iso()}\n", encoding="utf-8")
+            subprocess.run(
+                ["/bin/launchctl", "bootout", "system/org.shriek.pfwall"],
+                capture_output=True,
+                check=False,
+            )
             if BACKUP_PF_CONF.exists():
                 shutil.copy2(BACKUP_PF_CONF, ETC_PF_CONF)
             subprocess.run(["/sbin/pfctl", "-d"], capture_output=True, check=False)
-            print(json.dumps({"status": "PF_DISABLED"}))
+            print(json.dumps({"status": "PF_DISABLED", "daemon_paused": True}))
             return 0
 
         if args.cmd == "status":
