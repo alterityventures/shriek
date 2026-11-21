@@ -3,7 +3,13 @@
 Pure Python 3.10+ standard library. Zero hardcoded thresholds: all tunables
 load from runtime OrganismConfig dictionaries or JSON files.
 """
-from .coaster import BoundaryObservation, CoasterCycleResult, CoasterOrgan
+from .coaster import (
+    BoundaryObservation,
+    CoasterCycleResult,
+    CoasterOrgan,
+    CoasterSPITelemetry,
+    pack_coaster_spi_cmd,
+)
 from .config import OrganismConfig
 from .endocrine import EndocrineState, EndocrineSystem, TissueSetpoints
 from .evolution import (
@@ -70,6 +76,7 @@ __all__ = [
     "CausalEvent",
     "CoasterCycleResult",
     "CoasterOrgan",
+    "CoasterSPITelemetry",
     "DQPNodeTracker",
     "DQPState",
     "DomainKind",
@@ -119,5 +126,6 @@ __all__ = [
     "assert_umbra_machine_id",
     "detect_coerced_entrainment",
     "mstf_fuse",
+    "pack_coaster_spi_cmd",
     "wtp_accept",
 ]

@@ -755,6 +755,46 @@ class TestEvolutionSpecializationAndCoaster(unittest.TestCase):
         self.assertEqual(len(v_maj.agreeing_machine_ids), 6)
         self.assertLessEqual(v_maj.cluster_spread_ns, 1_000_000_000)
 
+    def test_coaster_v02_spi_codec_and_zero_ntp_step(self) -> None:
+        from organism.coaster import CoasterSPITelemetry, SPI_CMD_NAVIDSON_SURVEY, pack_coaster_spi_cmd
+
+        # 1. Verify exact 64-bit v0.2 MISO words from coaster_v02_top simulation (status=0xb8 -> 0xbd)
+        calm_word = (0xB8 << 56) | (2 << 48) | (37612 << 32) | (0 << 24) | (0 << 16) | 0x3E9D
+        calm = CoasterSPITelemetry.unpack(calm_word)
+        self.assertEqual(calm.version_nibble, 0xB)
+        self.assertTrue(calm.wire_armed)
+        self.assertFalse(calm.quarantine_lock)
+        self.assertFalse(calm.algedonic_latched)
+        self.assertEqual(calm.epoch_lsb, 2)
+        self.assertEqual(calm.active_port, 37612)
+        self.assertEqual(calm.spike_count, 0)
+
+        locked_word = (0xBD << 56) | (2 << 48) | (37612 << 32) | (0 << 24) | (3 << 16) | 0x41F0
+        locked = CoasterSPITelemetry.unpack(locked_word)
+        self.assertTrue(locked.quarantine_lock)
+        self.assertTrue(locked.algedonic_latched)
+        self.assertEqual(locked.spike_count, 3)
+
+        mosi = pack_coaster_spi_cmd(SPI_CMD_NAVIDSON_SURVEY, 16_000)
+        self.assertEqual(len(mosi), 8)
+        self.assertEqual(mosi[0], 0x05)
+
+        # 2. CoasterOrgan.step with claimed_ts_ns=None self-anchors via 4+1 Lorenz clock (zero NTP)
+        coaster = CoasterOrgan(node_id="coaster-v02-local", node_secret=b"v02-sovereign-coaster-secret")
+        res = coaster.step(
+            BoundaryObservation(
+                boot_epoch=1,
+                mono_tick=100,
+                domain=DomainKind.WIRE,
+                target_id="192.0.2.55",
+                features=(0.1, 0.1, 0.1, 0.0, 0.1, 0.1, 0.0, 0.0),
+                claimed_ts_ns=None,
+            )
+        )
+        self.assertTrue(res.umbra_verdict.accepted)
+        self.assertIsNotNone(res.umbra_verdict.accepted_ts_ns)
+        self.assertGreater(res.umbra_verdict.accepted_ts_ns or 0, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

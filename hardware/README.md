@@ -15,6 +15,7 @@ All build targets emit simulation binaries, waveforms (`.vcd`), and place-and-ro
 | [`step3_shifting_wall/`](step3_shifting_wall/) | `coaster_wall_top` | `40 MHz` + `125 MHz` | Dual-clock 2-FF airlock feeding pre-whitened Ariadne ports into a 3-stage `active -> grace -> retired` conveyor (`46.17 MHz` / `144.26 MHz PASS`). |
 | [`step4_coaster_complete/`](step4_coaster_complete/) | `coaster_v01_top` | `40 MHz` + `125 MHz` | Complete Coaster v0.1 core: Ariadne + Shifting Wall + 4-wire Mode-0 `64-bit` `SPI` nerve (`spi_nerve.v`) + **Navidson `5/8` Gauge** + `irq_out` + `AutonomicSafetyGate` quarantine shutter (`45.96 MHz` / `126.74 MHz PASS`, `3%` FFs, `10%` LUT4s, `75%` DSPs, `0%` BRAM). |
 | [`step5_edge_watcher/`](step5_edge_watcher/) | `edge_watcher_lif` | `125 MHz` | `(n-1)` Holographic Comoving Boundary Watcher: 4-axis Leaky-Integrate-and-Fire (`LIF`) spiking soma + refractory guard + VSM multi-axis `algedonic_irq` (`146.35 MHz PASS`, `181` FFs, `0` DSPs). |
+| [`step6_coaster_v02/`](step6_coaster_v02/) | `coaster_v02_top` | `40 MHz` + `125 MHz` | **Complete Coaster v0.2 Fused Organism**: Ariadne + Shifting Wall + `0xB` `64-bit` `SPI` Nerve + Navidson `5/8` Gauge + `(n-1)` `LIF` Spiking Watcher + `8 ns` Autonomic Algedonic Shutter (`47.47 MHz` / `130.29 MHz PASS`, `4%` FFs, `75%` DSPs, `0%` BRAM). |
 
 ---
 

@@ -11,6 +11,7 @@ evolutionary inline network-to-user organ (`WAN <-> Coaster <-> Users`):
 from __future__ import annotations
 
 import hashlib
+import struct
 from dataclasses import dataclass
 from typing import Mapping, Sequence
 
@@ -32,7 +33,75 @@ from .labyrinth import LabyrinthEngine
 from .manifold import ManifoldEngine, PlasticityMode, SurprisalVerdict
 from .mesh import DomainKind, FrameKind, MeshFrame
 from .spore import KinshipEdge, OrganCapability, SporeSwarm, SporeTicket
-from .umbra import DQPState, UmbraEngine, WTPVerdict
+from .umbra import DQPState, SovereignTimeVerdict, UmbraEngine, UmbraSovereignClock, WTPVerdict
+
+
+SPI_CMD_NOP: int = 0x00
+SPI_CMD_CLEAR_IRQ: int = 0x01
+SPI_CMD_QUARANTINE_ON: int = 0x02
+SPI_CMD_QUARANTINE_OFF: int = 0x03
+SPI_CMD_FORCE_ROTATE: int = 0x04
+SPI_CMD_NAVIDSON_SURVEY: int = 0x05
+
+
+@dataclass(frozen=True)
+class CoasterSPITelemetry:
+    """Decoded 64-bit MISO word from `coaster_v01_top` (0xA) or `coaster_v02_top` (0xB)."""
+
+    version_nibble: int
+    wire_armed: bool
+    quarantine_lock: bool
+    navidson_latched: bool
+    algedonic_latched: bool
+    pass_grace: bool
+    epoch_lsb: int
+    active_port: int
+    navidson_count: int
+    spike_count: int
+    mono_tick_lsb: int
+
+    @classmethod
+    def unpack(cls, raw: bytes | int) -> CoasterSPITelemetry:
+        word = struct.unpack(">Q", raw)[0] if isinstance(raw, (bytes, bytearray)) else int(raw)
+        magic = (word >> 60) & 0xF
+        if magic not in (0xA, 0xB):
+            raise ValueError(f"Invalid Coaster SPI magic nibble 0x{magic:x}; expected 0xA or 0xB")
+        flags = (word >> 56) & 0xF
+        epoch_lsb = (word >> 48) & 0xFF
+        active_port = (word >> 32) & 0xFFFF
+        if magic == 0xB:
+            nav_cnt = (word >> 24) & 0xFF
+            spk_cnt = (word >> 16) & 0xFF
+            algedonic = bool(flags & 0x1)
+            grace = False
+        else:
+            nav_cnt = (word >> 16) & 0xFFFF
+            spk_cnt = 0
+            algedonic = False
+            grace = bool(flags & 0x1)
+        return cls(
+            version_nibble=magic,
+            wire_armed=bool(flags & 0x8),
+            quarantine_lock=bool(flags & 0x4),
+            navidson_latched=bool(flags & 0x2),
+            algedonic_latched=algedonic,
+            pass_grace=grace,
+            epoch_lsb=epoch_lsb,
+            active_port=active_port,
+            navidson_count=nav_cnt,
+            spike_count=spk_cnt,
+            mono_tick_lsb=word & 0xFFFF,
+        )
+
+
+def pack_coaster_spi_cmd(opcode: int, arg: int = 0) -> bytes:
+    """Pack an 8-bit opcode + 56-bit argument into an MSB-first 8-byte MOSI frame."""
+    if not (0 <= opcode <= 0xFF):
+        raise ValueError("SPI opcode must fit in 8 bits")
+    if not (0 <= arg < (1 << 56)):
+        raise ValueError("SPI argument must fit in 56 bits")
+    word = ((opcode & 0xFF) << 56) | (arg & ((1 << 56) - 1))
+    return struct.pack(">Q", word)
 
 
 @dataclass(frozen=True)
@@ -98,6 +167,11 @@ class CoasterOrgan:
             config=self.config,
         )
         self.umbra = UmbraEngine(local_node_id=node_id, config=self.config)
+        self.sovereign_clock = UmbraSovereignClock(
+            local_machine_id=node_id,
+            master_key=node_secret,
+            config=self.config,
+        )
         self.manifold = ManifoldEngine(config=self.config, seed=seed)
         self.endocrine = EndocrineSystem(config=self.config)
         self.labyrinth = LabyrinthEngine(master_key=node_secret, config=self.config)
@@ -126,6 +200,7 @@ class CoasterOrgan:
             current_slot=current_slot,
         )
         self.umbra.register_peer(child_node_id)
+        self.sovereign_clock.register_machine_id(child_node_id)
         return edge
 
     def sever_spore(self, peer_node_id: str) -> tuple[bool, DQPState]:
@@ -140,8 +215,18 @@ class CoasterOrgan:
         """Execute one full `sense -> model -> refine -> safety_gate -> act` cycle."""
         slot = obs.mono_tick // max(1, self.config.epoch_duration_ticks)
 
-        # 1. Umbra multi-source clock fusion & witness quorum grading
-        claims: dict[str, int | None] = {self.node_id: obs.claimed_ts_ns}
+        # 1. Umbra multi-source clock fusion & zero-NTP sovereign fallback
+        local_claim_ns = obs.claimed_ts_ns
+        if local_claim_ns is None:
+            peer_valid = {
+                k: int(v)
+                for k, v in (obs.peer_clock_claims_ns or {}).items()
+                if v is not None and int(v) > 0
+            }
+            sov: SovereignTimeVerdict = self.sovereign_clock.resolve_time(peer_valid)
+            local_claim_ns = sov.authoritative_ns
+
+        claims: dict[str, int | None] = {self.node_id: local_claim_ns}
         if obs.peer_clock_claims_ns:
             for pid, pclaim in obs.peer_clock_claims_ns.items():
                 claims[pid] = pclaim
