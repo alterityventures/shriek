@@ -20,12 +20,17 @@ for addable, transferable mesh pucks:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import re
+import threading
+import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Mapping, Sequence
 
 from .config import OrganismConfig
+from .labyrinth import LorenzMaelstrom
 
 
 class DriftReading(str, Enum):
@@ -372,6 +377,7 @@ class UmbraEngine:
         self.cht = CHTHeightChain()
 
     def register_peer(self, peer_id: str) -> None:
+        assert_umbra_machine_id(peer_id)
         if peer_id not in self.trackers:
             self.trackers[peer_id] = DQPNodeTracker(source_id=peer_id)
 
@@ -428,3 +434,270 @@ class UmbraEngine:
         verdict = wtp_accept(committee_vals, delivery_skews_ns=skews, config=self.config)
         updated_states = {k: t.state for k, t in self.trackers.items()}
         return fusion, verdict, updated_states
+
+
+FORBIDDEN_NON_UMBRA_TOKENS: tuple[str, ...] = (
+    "ntp",
+    "sntp",
+    "gps",
+    "gnss",
+    "nmea",
+    "ptp",
+    "chrony",
+    "timesyncd",
+)
+
+
+def assert_umbra_machine_id(machine_id: str) -> str:
+    """Hard sovereign fence: reject any NTP, GPS, GNSS, or PTP time source unconditionally."""
+    cleaned = machine_id.strip()
+    if not cleaned:
+        raise ValueError("machine_id must be non-empty")
+    alpha_tokens = set(re.split(r"[^a-z]+", cleaned.lower()))
+    hit = alpha_tokens.intersection(FORBIDDEN_NON_UMBRA_TOKENS)
+    if hit:
+        raise ValueError(
+            f"Forbidden external non-Umbra clock source '{cleaned}' ({sorted(hit)[0]}): "
+            "zero NTP / zero GPS permitted"
+        )
+    return cleaned
+
+
+@dataclass(frozen=True)
+class LorenzBootReport:
+    active_machine_ids: tuple[str, ...]
+    control_machine_id: str | None
+    baseline_ns: int
+    active_spread_ns: int
+    control_span_ns: int
+    mean_lorenz_span_ns: int
+    total_elapsed_ns: int
+    lorenz_steps: int
+    lorenz_final_xyz: tuple[int, int, int]
+
+
+@dataclass(frozen=True)
+class SovereignTimeVerdict:
+    authoritative_ns: int
+    source: str                      # 'internal_lorenz_quorum' | 'umbra_cluster_majority'
+    agreeing_machine_ids: tuple[str, ...]
+    ignored_unknown_ids: tuple[str, ...]
+    cluster_spread_ns: int
+
+
+class UmbraSovereignClock:
+    """Non-adversarial, zero-NTP, zero-GPS Umbra clock keyed strictly by known `machine_id`s.
+
+    1. Cold boot spins `4` internal Lorenz micro-instances (+ `1` unloaded negative-control
+       instance by default = `5` odd internal `machine_id`s) for `< 1000 ms`, verifies bit-exact
+       reversible Lorenz agreement, trusts them explicitly, and averages their monotonic ticks.
+    2. Never consults any non-Umbra cluster (`NTP`/`GPS` raise `ValueError`; unknown `machine_id`s
+       are ignored; known `machine_id`s get `1` deduplicated vote each and are NEVER excluded).
+    3. Whenever strictly more known Umbra `machine_id`s return timestamps within `margin_ns`,
+       their straight arithmetic average becomes the authoritative time.
+    """
+
+    def __init__(
+        self,
+        *,
+        local_machine_id: str,
+        master_key: bytes,
+        known_machine_ids: Sequence[str] = (),
+        config: OrganismConfig | None = None,
+    ) -> None:
+        if len(master_key) < 16:
+            raise ValueError("master_key must be >= 16 bytes")
+        self.local_machine_id = assert_umbra_machine_id(local_machine_id)
+        self._master_key = master_key
+        self.config = config or OrganismConfig()
+
+        k = max(1, int(self.config.umbra_internal_instances))
+        self.active_internal_ids: tuple[str, ...] = tuple(
+            f"{self.local_machine_id}:u{i}" for i in range(k)
+        )
+        self.control_internal_id: str | None = (
+            f"{self.local_machine_id}:ctrl" if self.config.umbra_include_control else None
+        )
+        self.internal_ids: tuple[str, ...] = (
+            self.active_internal_ids + ((self.control_internal_id,) if self.control_internal_id else ())
+        )
+
+        self.known_machine_ids: set[str] = set(self.internal_ids)
+        for mid in known_machine_ids:
+            self.register_machine_id(mid)
+
+        self._boot_perf_ns: int | None = None
+        self._epoch_offset_ns: int = 0
+        self.last_boot_report: LorenzBootReport | None = None
+
+    def register_machine_id(self, machine_id: str) -> None:
+        """Add a sibling Umbra node's `machine_id` (1 silicon ID = 1 vote; never excluded)."""
+        self.known_machine_ids.add(assert_umbra_machine_id(machine_id))
+
+    def bootstrap_lorenz(self, *, steps: int | None = None) -> LorenzBootReport:
+        """Run `4` active Lorenz micro-instances (+ `1` unloaded control) under `< 1000 ms` drift."""
+        n_steps = int(steps if steps is not None else self.config.umbra_lorenz_boot_steps)
+        max_drift = int(self.config.umbra_cluster_margin_ns)
+        total_workers = len(self.internal_ids)
+        start_barrier = threading.Barrier(total_workers)
+
+        seed_digest = hashlib.blake2b(self._master_key, digest_size=24, person=b"SHK-BOOT-LRZ").digest()
+        ic = (
+            int.from_bytes(seed_digest[0:8], "big"),
+            int.from_bytes(seed_digest[8:16], "big"),
+            int.from_bytes(seed_digest[16:24], "big"),
+        )
+
+        def _run_worker(mid: str, is_control: bool) -> tuple[str, int, int, tuple[int, int, int] | None]:
+            maelstrom = None if is_control else LorenzMaelstrom(self._master_key, super_epoch=0)
+            start_barrier.wait()
+            t0 = time.perf_counter_ns()
+            if maelstrom is None:
+                # Unloaded negative control: zero Lorenz compute, measures bare barrier/timer overhead
+                t1 = time.perf_counter_ns()
+                return (mid, t0, t1, None)
+            spun = maelstrom.evolve_reversible(ic, n_steps)
+            rewound = maelstrom.rewind_to_initial(spun, n_steps)
+            if rewound != ic:
+                raise RuntimeError(f"Lorenz reversibility check failed on {mid}")
+            t1 = time.perf_counter_ns()
+            return (mid, t0, t1, spun)
+
+        t_wall_start = time.perf_counter_ns()
+        with ThreadPoolExecutor(max_workers=total_workers) as pool:
+            futs = [
+                pool.submit(_run_worker, mid, mid == self.control_internal_id)
+                for mid in self.internal_ids
+            ]
+            results = [f.result() for f in futs]
+        t_wall_end = time.perf_counter_ns()
+
+        active_ends: list[int] = []
+        active_spans: list[int] = []
+        ctrl_span = 0
+        all_ends: list[int] = []
+        ref_xyz: tuple[int, int, int] | None = None
+
+        for mid, t0, t1, xyz in results:
+            all_ends.append(t1)
+            if mid == self.control_internal_id:
+                ctrl_span = max(0, t1 - t0)
+            else:
+                active_ends.append(t1)
+                active_spans.append(max(0, t1 - t0))
+                if xyz is None:
+                    raise RuntimeError(f"Missing Lorenz state on active worker {mid}")
+                if ref_xyz is None:
+                    ref_xyz = xyz
+                elif xyz != ref_xyz:
+                    raise RuntimeError("Active Lorenz micro-instances diverged in chaotic state")
+
+        total_elapsed = max(0, t_wall_end - t_wall_start)
+        active_spread = (max(active_ends) - min(active_ends)) if active_ends else 0
+        if total_elapsed >= max_drift or active_spread >= max_drift:
+            raise TimeoutError(
+                f"Lorenz bootstrap exceeded max drift ({total_elapsed} ns elapsed, "
+                f"{active_spread} ns spread >= {max_drift} ns limit)"
+            )
+
+        # Trust all internal witnesses explicitly and take their straight integer average
+        baseline_ns = sum(all_ends) // len(all_ends)
+        self._boot_perf_ns = baseline_ns
+        self._epoch_offset_ns = baseline_ns
+        mean_lorenz_span = sum(active_spans) // max(1, len(active_spans))
+
+        report = LorenzBootReport(
+            active_machine_ids=self.active_internal_ids,
+            control_machine_id=self.control_internal_id,
+            baseline_ns=baseline_ns,
+            active_spread_ns=active_spread,
+            control_span_ns=ctrl_span,
+            mean_lorenz_span_ns=mean_lorenz_span,
+            total_elapsed_ns=total_elapsed,
+            lorenz_steps=n_steps,
+            lorenz_final_xyz=ref_xyz or ic,
+        )
+        self.last_boot_report = report
+        return report
+
+    def local_now_ns(self) -> int:
+        """Current internal monotonic reading derived from the Lorenz boot baseline."""
+        if self._boot_perf_ns is None:
+            self.bootstrap_lorenz()
+        assert self._boot_perf_ns is not None
+        elapsed = max(0, time.perf_counter_ns() - self._boot_perf_ns)
+        return self._epoch_offset_ns + elapsed
+
+    def resolve_time(
+        self,
+        peer_readings_ns: Mapping[str, int] | None = None,
+        *,
+        local_override_ns: int | None = None,
+    ) -> SovereignTimeVerdict:
+        """Resolve authoritative Umbra time without ever excluding known `machine_id`s.
+
+        - Forbidden sources (`ntp`, `gps`, `ptp`, ...) raise `ValueError` immediately.
+        - Unknown `machine_id`s (non-Umbra outsiders) are ignored (`ignored_unknown_ids`).
+        - Known `machine_id`s cast at most 1 vote each; if strictly more `machine_id`s agree
+          within `umbra_cluster_margin_ns` than our internal cohort alone, their straight
+          average becomes our authoritative time.
+        """
+        cur_local = int(local_override_ns) if local_override_ns is not None else self.local_now_ns()
+        margin = int(self.config.umbra_cluster_margin_ns)
+
+        # Seed map with our internal (4 active + 1 control = 5) explicitly trusted witnesses
+        votes: dict[str, int] = {mid: cur_local for mid in self.internal_ids}
+        ignored: list[str] = []
+
+        if peer_readings_ns:
+            for raw_id, raw_ts in sorted(peer_readings_ns.items()):
+                mid = assert_umbra_machine_id(raw_id)
+                if mid not in self.known_machine_ids:
+                    ignored.append(mid)
+                    continue
+                ts_val = int(raw_ts)
+                if ts_val > 0:
+                    votes[mid] = ts_val
+
+        # Sliding window over sorted (ts, mid) to find largest cohort within `margin`
+        ordered = sorted((ts, mid) for mid, ts in votes.items())
+        best_slice: list[tuple[int, str]] = []
+        right = 0
+        for left in range(len(ordered)):
+            while right < len(ordered) and (ordered[right][0] - ordered[left][0]) <= margin:
+                right += 1
+            window = ordered[left:right]
+            if len(window) > len(best_slice):
+                best_slice = window
+
+        internal_set = set(self.internal_ids)
+        best_ids = tuple(mid for _, mid in best_slice)
+        best_vals = [ts for ts, _ in best_slice]
+        avg_ns = sum(best_vals) // len(best_vals)
+        spread_ns = best_vals[-1] - best_vals[0]
+
+        # Upgrade to external cluster majority whenever more total machine_ids agree than internal alone
+        used_cluster = len(best_slice) > len(self.internal_ids) or not set(best_ids).issubset(internal_set)
+        if len(best_slice) <= len(self.internal_ids) and set(best_ids) != internal_set:
+            # Tie or smaller external group: hold our internal cohort explicitly
+            return SovereignTimeVerdict(
+                authoritative_ns=cur_local,
+                source="internal_lorenz_quorum",
+                agreeing_machine_ids=self.internal_ids,
+                ignored_unknown_ids=tuple(ignored),
+                cluster_spread_ns=0,
+            )
+
+        if used_cluster and local_override_ns is None and self._boot_perf_ns is not None:
+            # Smoothly align our local offset to the larger agreeing Umbra cluster (zero exclusion!)
+            now_perf = time.perf_counter_ns()
+            self._boot_perf_ns = now_perf
+            self._epoch_offset_ns = avg_ns
+
+        return SovereignTimeVerdict(
+            authoritative_ns=avg_ns,
+            source="umbra_cluster_majority" if used_cluster else "internal_lorenz_quorum",
+            agreeing_machine_ids=best_ids,
+            ignored_unknown_ids=tuple(ignored),
+            cluster_spread_ns=spread_ns,
+        )

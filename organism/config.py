@@ -20,6 +20,10 @@ class OrganismConfig:
     umbra_honest_eps_ns: int = 50_000_000          # 50ms honest source error bound (eHon)
     umbra_wtp_window_ns: int = 100_000_000         # 100ms WTP cluster acceptance window (DeltaT)
     umbra_byzantine_f_max: int = 1                 # max faulty witnesses tolerated in quorum
+    umbra_internal_instances: int = 4              # active Lorenz micro-instances on cold boot
+    umbra_include_control: bool = True             # +1 unloaded negative-control timer instance (4+1=5)
+    umbra_lorenz_boot_steps: int = 512             # reversible Lorenz turns per active instance (<1000ms)
+    umbra_cluster_margin_ns: int = 1_000_000_000   # 1000ms max drift & cluster agreement margin
     dqp_drag_quorum: int = 3                       # q consecutive DRAGGED -> DRIFTED
     dqp_reentry_healthy: int = 4                   # r consecutive HEALTHY -> ACTIVE
     dqp_offline_absent: int = 3                    # OMax consecutive ABSENT -> OFFLINE (never DRIFTED)

@@ -699,6 +699,62 @@ class TestEvolutionSpecializationAndCoaster(unittest.TestCase):
         self.assertTrue(hallway.vanished_hallway)
         self.assertTrue(hallway.anomaly)
 
+    def test_umbra_sovereign_clock_zero_ntp_lorenz_4plus1_and_cluster_majority(self) -> None:
+        from organism.umbra import UmbraSovereignClock, assert_umbra_machine_id
+
+        # 1. Hard fence: NTP, GPS, GNSS, and PTP sources are unconditionally rejected
+        for forbidden in ("ntp:pool.ntp.org", "gps0", "gnss-roof", "ptp-grandmaster", "0.au.ntp.org"):
+            with self.assertRaises(ValueError):
+                assert_umbra_machine_id(forbidden)
+
+        peer_ids = tuple(f"efuse-spore-{i:02d}" for i in range(1, 7))
+        clk = UmbraSovereignClock(
+            local_machine_id="ecp5-cell-01",
+            master_key=b"umbra-sovereign-zero-ntp-key-001",
+            known_machine_ids=peer_ids,
+        )
+        # 4 active Lorenz micro-instances + 1 unloaded negative control = 5 odd internal IDs
+        self.assertEqual(len(clk.active_internal_ids), 4)
+        self.assertEqual(clk.control_internal_id, "ecp5-cell-01:ctrl")
+        self.assertEqual(len(clk.internal_ids), 5)
+
+        # 2. Cold-boot Lorenz spin finishes well under 1000 ms with bit-exact convergence
+        report = clk.bootstrap_lorenz()
+        self.assertLess(report.total_elapsed_ns, 1_000_000_000)
+        self.assertLess(report.active_spread_ns, 1_000_000_000)
+        self.assertGreaterEqual(report.mean_lorenz_span_ns, report.control_span_ns)
+
+        # 3. Minority rebooted siblings (3 < 5 internal) do NOT drag our running clock AND are NOT excluded
+        v_hold = clk.resolve_time(
+            {
+                "efuse-spore-01": 12_000_000,
+                "efuse-spore-02": 14_000_000,
+                "efuse-spore-03": 15_000_000,
+                "unregistered-stranger-99": 12_000_000,
+            },
+            local_override_ns=500_000_000_000,
+        )
+        self.assertEqual(v_hold.source, "internal_lorenz_quorum")
+        self.assertEqual(v_hold.authoritative_ns, 500_000_000_000)
+        self.assertEqual(v_hold.ignored_unknown_ids, ("unregistered-stranger-99",))
+        self.assertIn("efuse-spore-01", clk.known_machine_ids)
+
+        # 4. Larger cluster majority (6 known machine_ids > 5 internal) within 1000 ms wins cleanly by average
+        cluster_samples = {
+            "efuse-spore-01": 900_000_100_000,
+            "efuse-spore-02": 900_000_200_000,
+            "efuse-spore-03": 900_000_300_000,
+            "efuse-spore-04": 900_000_400_000,
+            "efuse-spore-05": 900_000_500_000,
+            "efuse-spore-06": 900_000_900_000,
+        }
+        v_maj = clk.resolve_time(cluster_samples, local_override_ns=10_000_000)
+        expected_avg = sum(cluster_samples.values()) // len(cluster_samples)
+        self.assertEqual(v_maj.source, "umbra_cluster_majority")
+        self.assertEqual(v_maj.authoritative_ns, expected_avg)
+        self.assertEqual(len(v_maj.agreeing_machine_ids), 6)
+        self.assertLessEqual(v_maj.cluster_spread_ns, 1_000_000_000)
+
 
 if __name__ == "__main__":
     unittest.main()
