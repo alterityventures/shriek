@@ -13,8 +13,11 @@ import math
 import struct
 import uuid
 from dataclasses import dataclass
+from typing import Literal
 
 from .config import OrganismConfig
+
+DyeMode = Literal["v8_legacy", "v8_whitened", "v4_camouflaged"]
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,18 @@ class DyeStamp:
     cell_id: int
     slot: int
     nonce14: int
+    mode: DyeMode = "v8_legacy"
+
+    def sanitized_attribution(self) -> dict[str, str | int]:
+        """Return R-a safe attribution metadata without exposing the raw UUID string."""
+        burn_digest = hashlib.sha256(self.uuid_str.encode("utf-8")).hexdigest()[:16]
+        return {
+            "mode": self.mode,
+            "cell_id": self.cell_id,
+            "slot": self.slot,
+            "nonce14": self.nonce14,
+            "burn_digest_sha256_16": burn_digest,
+        }
 
 
 # The Navidson constant (5/8 = 0.625): normalized threshold where interior monotonic bulk time
@@ -458,54 +473,126 @@ class LabyrinthEngine:
             return 0.0
         return round(num / (den_d * den_p), 6)
 
-    # --- RFC 9562 UUIDv8 Cryptographic UV Dye-Packs ---
+    # --- RFC 9562 UUIDv8 / UUIDv4-Camouflaged Cryptographic UV Dye-Packs ---
 
-    def mint_dye_uuid(self, *, cell_id: int, slot: int, nonce14: int = 0) -> DyeStamp:
-        """Mint a valid RFC 9562 UUIDv8 embedding (cell_id:16, slot:32, nonce:14, tag:60)."""
+    _DYE_MODES: tuple[DyeMode, ...] = ("v8_legacy", "v8_whitened", "v4_camouflaged")
+    _TAG60_MASK: int = (1 << 60) - 1
+    _HDR62_MASK: int = (1 << 62) - 1
+
+    def mint_dye_uuid(
+        self,
+        *,
+        cell_id: int,
+        slot: int,
+        nonce14: int = 0,
+        mode: DyeMode = "v8_legacy",
+    ) -> DyeStamp:
+        """Mint a valid RFC 9562 Dye-Pack UUID (`v8_legacy`, `v8_whitened`, or `v4_camouflaged`)."""
+        if mode not in self._DYE_MODES:
+            raise ValueError(f"Unsupported dye mode: {mode!r}")
+
         c16 = cell_id & 0xFFFF
         s32 = slot & 0xFFFFFFFF
         n14 = nonce14 & 0x3FFF
-        tag60 = self._dye_tag60(c16, s32, n14)
+        plain_hdr62 = (c16 << 46) | (s32 << 14) | n14
+
+        tag60 = self._dye_tag60(c16, s32, n14, mode=mode)
+        if mode == "v8_legacy":
+            hdr62 = plain_hdr62
+            version = 0x8
+        elif mode == "v8_whitened":
+            hdr62 = plain_hdr62 ^ self._dye_mask62(tag60)
+            version = 0x8
+        else:
+            hdr62 = plain_hdr62 ^ self._dye_mask62(tag60)
+            version = 0x4
 
         # Layout (128 bits):
-        # bits 127..80 (48 bits): c16 (16) || s32 (32)
-        # bits 79..76  (4 bits) : version = 0x8 (UUIDv8)
-        # bits 75..64  (12 bits): high 12 bits of n14
-        # bits 63..62  (2 bits) : variant = 0b10
-        # bits 61..60  (2 bits) : low 2 bits of n14
+        # bits 127..80 (48 bits): hdr62[61..14]
+        # bits 79..76  (4 bits) : version (0x8 or 0x4)
+        # bits 75..64  (12 bits): hdr62[13..2]
+        # bits 63..62  (2 bits) : variant = 0b10 (RFC 9562 / RFC 4122)
+        # bits 61..60  (2 bits) : hdr62[1..0]
         # bits 59..0   (60 bits): keyed BLAKE2s tag60
-        custom_a = (c16 << 32) | s32
-        ver_and_b = (0x8 << 12) | ((n14 >> 2) & 0xFFF)
-        var_and_c = (0b10 << 62) | ((n14 & 0b11) << 60) | tag60
+        custom_a = (hdr62 >> 14) & 0xFFFFFFFFFFFF
+        ver_and_b = (version << 12) | ((hdr62 >> 2) & 0xFFF)
+        var_and_c = (0b10 << 62) | ((hdr62 & 0b11) << 60) | tag60
         int128 = (custom_a << 80) | (ver_and_b << 64) | var_and_c
         u = str(uuid.UUID(int=int128))
-        return DyeStamp(uuid_str=u, cell_id=c16, slot=s32, nonce14=n14)
+        return DyeStamp(uuid_str=u, cell_id=c16, slot=s32, nonce14=n14, mode=mode)
 
-    def verify_dye_uuid(self, candidate: str) -> DyeStamp | None:
-        """Verify an RFC 9562 UUIDv8 string; return DyeStamp iff the 60-bit HMAC tag matches."""
+    def verify_dye_uuid(
+        self,
+        candidate: str,
+        mode: DyeMode | None = None,
+    ) -> DyeStamp | None:
+        """Verify an RFC 9562 Dye-Pack UUID; return DyeStamp iff the 60-bit BLAKE2s tag matches."""
+        if mode is not None and mode not in self._DYE_MODES:
+            raise ValueError(f"Unsupported dye mode: {mode!r}")
+
         try:
             u = uuid.UUID(candidate)
-        except ValueError:
+        except (ValueError, AttributeError, TypeError):
             return None
-        if u.version != 8 or u.variant != uuid.RFC_4122:
+        if u.variant != uuid.RFC_4122:
             return None
 
         val = u.int
         custom_a = (val >> 80) & 0xFFFFFFFFFFFF
         ver_and_b = (val >> 64) & 0xFFFF
         var_and_c = val & 0xFFFFFFFFFFFFFFFF
+        hdr62 = (custom_a << 14) | ((ver_and_b & 0xFFF) << 2) | ((var_and_c >> 60) & 0b11)
+        tag60 = var_and_c & self._TAG60_MASK
 
-        c16 = (custom_a >> 32) & 0xFFFF
-        s32 = custom_a & 0xFFFFFFFF
-        n14 = ((ver_and_b & 0xFFF) << 2) | ((var_and_c >> 60) & 0b11)
-        tag60 = var_and_c & ((1 << 60) - 1)
-
-        expected = self._dye_tag60(c16, s32, n14)
-        if not hmac.compare_digest(tag60.to_bytes(8, "big"), expected.to_bytes(8, "big")):
+        if mode is not None:
+            modes_to_check: tuple[DyeMode, ...] = (mode,)
+        elif u.version == 8:
+            modes_to_check = ("v8_whitened", "v8_legacy")
+        elif u.version == 4:
+            modes_to_check = ("v4_camouflaged",)
+        else:
             return None
-        return DyeStamp(uuid_str=str(u), cell_id=c16, slot=s32, nonce14=n14)
 
-    def _dye_tag60(self, c16: int, s32: int, n14: int) -> int:
+        for cand_mode in modes_to_check:
+            expected_version = 4 if cand_mode == "v4_camouflaged" else 8
+            if u.version != expected_version:
+                continue
+            if cand_mode == "v8_legacy":
+                plain_hdr62 = hdr62
+            else:
+                plain_hdr62 = hdr62 ^ self._dye_mask62(tag60)
+            c16 = (plain_hdr62 >> 46) & 0xFFFF
+            s32 = (plain_hdr62 >> 14) & 0xFFFFFFFF
+            n14 = plain_hdr62 & 0x3FFF
+            expected_tag = self._dye_tag60(c16, s32, n14, mode=cand_mode)
+            if hmac.compare_digest(tag60.to_bytes(8, "big"), expected_tag.to_bytes(8, "big")):
+                return DyeStamp(
+                    uuid_str=str(u),
+                    cell_id=c16,
+                    slot=s32,
+                    nonce14=n14,
+                    mode=cand_mode,
+                )
+        return None
+
+    def _dye_tag60(self, c16: int, s32: int, n14: int, *, mode: DyeMode = "v8_legacy") -> int:
+        if mode == "v8_legacy":
+            person = b"SHK-DYE8"
+        elif mode == "v8_whitened":
+            person = b"SHK-DYEW"
+        elif mode == "v4_camouflaged":
+            person = b"SHK-DYE4"
+        else:
+            raise ValueError(f"Unsupported dye mode: {mode!r}")
         hdr = struct.pack(">HIH", c16, s32, n14)
-        digest = hashlib.blake2s(hdr, key=self._key[:32], digest_size=8, person=b"SHK-DYE8").digest()
-        return int.from_bytes(digest, "big") & ((1 << 60) - 1)
+        digest = hashlib.blake2s(hdr, key=self._key[:32], digest_size=8, person=person).digest()
+        return int.from_bytes(digest, "big") & self._TAG60_MASK
+
+    def _dye_mask62(self, tag60: int) -> int:
+        digest = hashlib.blake2s(
+            tag60.to_bytes(8, "big"),
+            key=self._key[:32],
+            digest_size=8,
+            person=b"SHK-MASK",
+        ).digest()
+        return int.from_bytes(digest, "big") & self._HDR62_MASK

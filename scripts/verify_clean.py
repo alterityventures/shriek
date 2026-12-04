@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -117,6 +118,17 @@ def token_sha_prefix(tok: str) -> str:
     return hashlib.sha256(tok.lower().encode("utf-8")).hexdigest()[:16]
 
 
+def _is_gitignored_ds_store(root: Path, rel_path: Path) -> bool:
+    if rel_path.name != ".DS_Store" or not (root / ".git").exists():
+        return False
+    res = subprocess.run(
+        ["git", "-C", str(root), "check-ignore", "-q", rel_path.as_posix()],
+        capture_output=True,
+        check=False,
+    )
+    return res.returncode == 0
+
+
 def iter_repo_files(root: Path):
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         rel_dir = Path(dirpath).relative_to(root)
@@ -126,7 +138,10 @@ def iter_repo_files(root: Path):
             if d not in {".git", "__pycache__", ".pytest_cache", ".venv", "venv"}
         ]
         for fn in sorted(filenames):
-            yield Path(dirpath) / fn, rel_dir / fn
+            rel_path = rel_dir / fn
+            if _is_gitignored_ds_store(root, rel_path):
+                continue
+            yield Path(dirpath) / fn, rel_path
 
 
 def scan_repo(root: Path) -> list[str]:

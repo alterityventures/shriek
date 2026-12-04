@@ -29,6 +29,7 @@ from .germline import CausalEvent, GermlineLedger, ProvenanceError, TamperError
 from .labyrinth import (
     NAVIDSON_FIVE_EIGHTHS,
     AriadneThread,
+    DyeMode,
     DyeStamp,
     LabyrinthEngine,
     LorenzConstants,
@@ -81,6 +82,7 @@ __all__ = [
     "DQPState",
     "DomainKind",
     "DriftReading",
+    "DyeMode",
     "DyeStamp",
     "EndocrineState",
     "EndocrineSystem",

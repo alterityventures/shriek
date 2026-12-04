@@ -46,6 +46,13 @@ class TestRepositoryCleanliness(unittest.TestCase):
             self.assertIn("non-placeholder email domain", joined)
             self.assertIn("seal custody directory inside repo", joined)
 
+    def test_scanner_catches_ds_store_in_nongit_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".DS_Store").write_text("finder\n", encoding="utf-8")
+            violations = scan_repo(root)
+            self.assertIn("forbidden filename '.DS_Store'", "\n".join(violations))
+
 
 if __name__ == "__main__":
     unittest.main()
